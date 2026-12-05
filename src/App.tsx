@@ -1160,12 +1160,24 @@ export function App() {
     onSuccess: () => {
       setResult(null);
       setConfirmClear(false);
+      setPreparedMap({});
       queryClient.invalidateQueries({ queryKey: ["history"] });
     },
-    onError: (error) => {
-      setParseError(error instanceof Error ? error.message : "清空失败，请重试");
-    },
   });
+
+  const clearCancelRef = useRef<HTMLButtonElement>(null);
+
+  // Clear-all dialog: Esc closes it (never while a clear is in flight)
+  // and focus starts on 「取消」 so a stray tap/Enter cannot confirm.
+  useEffect(() => {
+    if (!confirmClear) return;
+    clearCancelRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !clearHistory.isPending) setConfirmClear(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmClear, clearHistory.isPending]);
 
   const submitParse = () => {
     if (!input.trim()) {
@@ -1602,34 +1614,17 @@ export function App() {
                 </p>
               )}
             </div>
-            {records.length > 0 && !confirmClear && (
+            {records.length > 0 && (
               <button
                 type="button"
-                onClick={() => setConfirmClear(true)}
+                onClick={() => {
+                  clearHistory.reset();
+                  setConfirmClear(true);
+                }}
                 className="h-9 shrink-0 rounded-full px-3 text-sm text-[var(--dim)] active:bg-[var(--surface)]"
               >
                 清空全部
               </button>
-            )}
-            {confirmClear && (
-              <span className="flex shrink-0 items-center gap-2">
-                <span className="text-sm text-[var(--dim)]">确认清空？</span>
-                <button
-                  type="button"
-                  onClick={() => clearHistory.mutate()}
-                  disabled={clearHistory.isPending}
-                  className="h-9 rounded-full bg-[var(--accent-red)] px-3 text-sm font-semibold text-white disabled:opacity-50"
-                >
-                  清空
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="h-9 rounded-full px-3 text-sm text-[var(--dim)]"
-                >
-                  取消
-                </button>
-              </span>
             )}
           </div>
 
@@ -1739,6 +1734,53 @@ export function App() {
             ))}
           </ul>
         </section>
+        )}
+
+        {confirmClear && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
+            onClick={() => {
+              if (!clearHistory.isPending) setConfirmClear(false);
+            }}
+          >
+            <div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="clear-dialog-title"
+              aria-describedby="clear-dialog-desc"
+              className="clear-dialog-card w-full max-w-sm rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 id="clear-dialog-title" className="text-lg font-bold">清空全部记录？</h3>
+              <p id="clear-dialog-desc" className="mt-2 text-sm text-[var(--dim)]">
+                将删除全部 {records.length} 条解析记录，删除后无法恢复
+              </p>
+              {clearHistory.isError && (
+                <p role="alert" className="mt-3 rounded-2xl bg-[rgba(254,44,85,0.12)] px-3 py-2.5 text-sm text-[#ff6b8a]">
+                  {clearHistory.error instanceof Error ? clearHistory.error.message : "清空失败，请重试"}
+                </p>
+              )}
+              <div className="mt-5 flex gap-2">
+                <button
+                  ref={clearCancelRef}
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  disabled={clearHistory.isPending}
+                  className="h-10 flex-1 rounded-full border border-[var(--border)] px-4 text-sm font-medium active:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearHistory.mutate()}
+                  disabled={clearHistory.isPending}
+                  className="h-10 flex-1 rounded-full bg-[var(--accent-red)] px-4 text-sm font-semibold text-white disabled:opacity-50"
+                >
+                  {clearHistory.isPending ? "清空中…" : "清空"}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {view === "home" && (

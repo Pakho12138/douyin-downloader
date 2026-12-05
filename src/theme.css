@@ -125,6 +125,20 @@
   .history-error-card { animation: none; }
 }
 
+/* Clear-all confirm dialog — gentle entrance, matching the
+   history-error-card pattern above */
+@keyframes clear-dialog-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.clear-dialog-card {
+  animation: clear-dialog-in 0.24s ease-out both;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+}
+@media (prefers-reduced-motion: reduce) {
+  .clear-dialog-card { animation: none; }
+}
+
 /* Download progress — indeterminate bar inside the download button
    while no byte percentage exists yet (same as the Space version) */
 @keyframes dl-indeterminate {
