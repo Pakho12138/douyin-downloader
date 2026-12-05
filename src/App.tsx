@@ -36,6 +36,40 @@ function triggerDownload(url: string, filename: string) {
   a.remove();
 }
 
+function isTouchDevice(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}
+
+/**
+ * A file (or set of files) fetched into the page and staged on its
+ * download button. Delivery is deliberately a SECOND tap on that same
+ * button, for two reasons:
+ * - A web page cannot write to the phone's photo library directly.
+ *   The only route is the system share sheet (`navigator.share` with
+ *   files → 「存储视频/存储图像」), and iOS only opens that sheet while
+ *   a fresh user gesture is active — a long fetch always outlives the
+ *   original tap's activation, so share-after-fetch silently fails.
+ * - The single-tap alternative (blob + <a download>) hands the file
+ *   to the browser's own download manager: it lands in Files, not the
+ *   photo library, and Safari shows it downloading all over again.
+ * So: first tap fetches the bytes once (progress on the button) and
+ * the label switches to 「保存到图库」; the second tap is a new
+ * gesture, so the share call inside its handler goes through and the
+ * user saves to the library from the system sheet. The bytes are
+ * never transferred twice.
+ */
+type PreparedFile = { blob: Blob; filename: string };
+type PreparedSave = {
+  key: string;
+  recordId: number;
+  files: PreparedFile[];
+  label: string;
+};
+
 /**
  * Same-origin relay for a CDN media URL (see functions/api/video.ts):
  * the douyinvod hosts send no CORS headers, so a direct browser fetch
@@ -214,6 +248,7 @@ function ClipPager({
   savingKey,
   copiedKey,
   dlProgress,
+  preparedMap,
 }: {
   record: RecordView;
   onSaveClip: (record: RecordView, clip: ClipView, index: number) => void;
@@ -221,6 +256,7 @@ function ClipPager({
   savingKey: string | null;
   copiedKey: string | null;
   dlProgress: Record<string, DlProgress>;
+  preparedMap: Record<string, unknown>;
 }) {
   const clips = record.clips;
   const [index, setIndex] = useState(0);
@@ -304,7 +340,7 @@ function ClipPager({
           disabled={savingKey === saveKey}
           className="btn-duotone inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
         >
-          <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : "保存视频"}
+          <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "下载中") : preparedMap[saveKey] ? "保存到图库" : "下载视频"}
         </button>
       </div>
     </div>
@@ -318,6 +354,7 @@ function ImageCell({
   url,
   index,
   saving,
+  prepared,
   disabled,
   onSave,
   onNeedRepair,
@@ -327,6 +364,7 @@ function ImageCell({
   url: string;
   index: number;
   saving: boolean;
+  prepared: boolean;
   disabled: boolean;
   onSave: () => void;
   onNeedRepair: (record: RecordView) => Promise<unknown>;
@@ -399,7 +437,7 @@ function ImageCell({
         className="flex h-10 w-full items-center justify-center gap-1.5 text-sm font-medium active:bg-[var(--border)] disabled:opacity-50"
       >
         <IconDownload className="h-4 w-4" />
-        {saving ? dlLabel(progress, "保存中") : `保存第 ${index + 1} 张`}
+        {saving ? dlLabel(progress, "下载中") : prepared ? "保存到图库" : `下载第 ${index + 1} 张`}
       </button>
     </figure>
   );
@@ -610,6 +648,10 @@ export function App() {
   const [result, setResult] = useState<RecordView | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [fileError, setFileError] = useState<{ id: number; msg: string } | null>(null);
+  const [saveNote, setSaveNote] = useState<{ id: number; msg: string } | null>(null);
+  // Files fetched and staged on their buttons, awaiting the
+  // 「保存到图库」 tap that delivers them via the system share sheet.
+  const [preparedMap, setPreparedMap] = useState<Record<string, PreparedSave>>({});
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savingAll, setSavingAll] = useState(false);
@@ -657,30 +699,20 @@ export function App() {
   });
 
   /**
-   * Single streaming download, speed first (final spec, 2026-12-05):
+   * Single streaming fetch, speed first (final spec, 2026-12-05):
    * one fetch, body read chunk-by-chunk in a single pass — never
    * split into ranged/chunked requests. Bytes are counted as they
    * arrive and the progress is reported coarsely (on percent / 0.1MB
    * / 300ms changes) onto the download button itself via dlProgress.
    * The finished blob is cached in memory for this page session, so
-   * downloading the same item again does not re-transfer it.
-   * Returns the blob (also used to derive image file extensions), or
-   * null on failure.
+   * staging the same item again does not re-transfer it. This only
+   * FETCHES — delivery (share sheet on touch devices, anchor
+   * download on desktop) is deliverFetched / deliverPrepared's job.
+   * Returns the blob, or null on failure.
    */
-  const streamDownload = async (
-    key: string,
-    url: string,
-    filename: string | ((blob: Blob) => string),
-  ): Promise<Blob | null> => {
-    const save = (blob: Blob) => {
-      const name = typeof filename === "function" ? filename(blob) : filename;
-      const objUrl = URL.createObjectURL(blob);
-      triggerDownload(objUrl, name);
-      window.setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
-    };
+  const streamFetch = async (key: string, url: string): Promise<Blob | null> => {
     const cached = blobCacheRef.current.get(url);
     if (cached) {
-      save(cached);
       return cached;
     }
     const startedAt = Date.now();
@@ -716,7 +748,6 @@ export function App() {
         const blob = await res.blob();
         if (blob.size === 0) return null;
         blobCacheRef.current.set(url, blob);
-        save(blob);
         return blob;
       }
       const reader = res.body.getReader();
@@ -753,7 +784,6 @@ export function App() {
         type: contentType || "application/octet-stream",
       });
       blobCacheRef.current.set(url, blob);
-      save(blob);
       return blob;
     } catch {
       return null;
@@ -767,14 +797,93 @@ export function App() {
     }
   };
 
-  const fetchToDownload = async (url: string, filename: string): Promise<boolean> => {
+  const fetchBlob = async (url: string): Promise<Blob | null> => {
     // Keyed by URL so the button that started it shows its progress.
-    return (await streamDownload(`dl:${url}`, url, filename)) != null;
+    return streamFetch(`dl:${url}`, url);
   };
 
-  /** Progress lookup for a download started via fetchToDownload. */
+  /** Progress lookup for a fetch started via fetchBlob. */
   const urlProgress = (url: string | null): DlProgress | undefined =>
     url ? dlProgress[`dl:${url}`] : undefined;
+
+  /* ---------- staged delivery (fetch once, save on the next tap) ---------- */
+
+  /** Browser-download delivery, one anchor click per file. Only used
+   *  where that is the right outcome: desktop, or as the share
+   *  sheet's fallback. The staged state is kept afterwards — the
+   *  button stays 「保存到图库」 and another tap delivers again. */
+  const finishWithAnchor = (p: PreparedSave) => {
+    p.files.forEach((f, i) => {
+      window.setTimeout(() => {
+        const objUrl = URL.createObjectURL(f.blob);
+        triggerDownload(objUrl, f.filename);
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
+      }, i * 350);
+    });
+  };
+
+  const stagePrepared = (p: PreparedSave) => {
+    // Merge per key — never replace the whole map, or an item staged
+    // earlier would lose its 「保存到图库」 state.
+    setPreparedMap((cur) => ({ ...cur, [p.key]: p }));
+    setSaveNote(null);
+  };
+
+  /** Routes a freshly fetched file: touch devices stage it for the
+   *  save-button tap (share sheet → photo library); desktop
+   *  downloads it right away. */
+  const deliverFetched = (p: PreparedSave) => {
+    if (isTouchDevice()) {
+      stagePrepared(p);
+    } else {
+      finishWithAnchor(p);
+    }
+  };
+
+  /**
+   * The 「保存到图库」 tap handler. NOT async up to the share call:
+   * the Files are built and `navigator.share` is invoked
+   * synchronously inside the tap, while the gesture's activation is
+   * alive — that is what makes the iOS system sheet actually open,
+   * with 「存储视频」/「存储图像」 writing straight to the photo
+   * library. The promise only reports on the sheet itself: resolving
+   * does NOT prove the file reached the library, so no "已保存"
+   * claim is shown and the button stays 「保存到图库」; an
+   * AbortError means the user dismissed the sheet → 「已取消保存」.
+   */
+  const deliverPrepared = (p: PreparedSave) => {
+    const files = p.files.map(
+      (f) =>
+        new File([f.blob], f.filename, {
+          type: f.blob.type || "application/octet-stream",
+        }),
+    );
+    let canShareFiles = false;
+    try {
+      canShareFiles =
+        typeof navigator.share === "function" &&
+        typeof navigator.canShare === "function" &&
+        navigator.canShare({ files });
+    } catch {
+      canShareFiles = false;
+    }
+    if (!canShareFiles) {
+      finishWithAnchor(p);
+      return;
+    }
+    navigator.share({ files }).then(
+      () => {
+        setSaveNote((n) => (n?.id === p.recordId ? null : n));
+      },
+      (error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          setSaveNote({ id: p.recordId, msg: "已取消保存" });
+        } else {
+          finishWithAnchor(p);
+        }
+      },
+    );
+  };
 
   const applyRefreshed = (freshRecord: RecordView) => {
     setResult((current) =>
@@ -817,34 +926,40 @@ export function App() {
   };
 
   /**
-   * One download attempt for a media URL, keeping the button's
-   * progress keyed to the original URL: try the CDN directly first
-   * (fastest when it happens to allow it), then the same-origin
-   * relay — the douyinvod hosts send no CORS headers, so the direct
-   * fetch usually rejects even for a perfectly fresh link, and the
-   * relay is what actually delivers the file.
+   * Fetches one media file's blob, keeping the button's progress
+   * keyed to the original URL: try the CDN directly first (fastest
+   * when it happens to allow it), then the same-origin relay — the
+   * douyinvod hosts send no CORS headers, so the direct fetch
+   * usually rejects even for a perfectly fresh link, and the relay
+   * is what actually delivers the bytes.
    */
-  const fetchMediaWithRelay = async (
-    url: string,
-    filename: string,
-  ): Promise<boolean> => {
-    if (await fetchToDownload(url, filename)) return true;
-    const blob = await streamDownload(`dl:${url}`, mediaProxy(url), filename);
-    return blob != null;
+  const fetchMediaBlob = async (url: string): Promise<Blob | null> => {
+    const direct = await fetchBlob(url);
+    if (direct) return direct;
+    return streamFetch(`dl:${url}`, mediaProxy(url));
   };
 
   const downloadVideo = async (record: RecordView) => {
+    // Second tap on this button, now labelled 「保存到图库」: deliver
+    // the staged file. deliverPrepared runs before any await so the
+    // share call stays inside this tap's gesture activation.
+    const staged = preparedMap[`video-${record.id}`];
+    if (staged) {
+      deliverPrepared(staged);
+      return;
+    }
     if (downloadingId != null || !record.videoUrl) return;
     setDownloadingId(record.id);
     setFileError(null);
+    setSaveNote(null);
     const filename = `${baseName(record.title, record.awemeId)}.mp4`;
-    let ok = await fetchMediaWithRelay(record.videoUrl, filename);
-    if (!ok) {
+    let blob = await fetchMediaBlob(record.videoUrl);
+    if (!blob) {
       // Signed CDN URLs expire; ask the server for a fresh one and retry once.
       try {
         const fresh = await refreshMedia(record);
         if (fresh.videoUrl) {
-          ok = await fetchMediaWithRelay(fresh.videoUrl, filename);
+          blob = await fetchMediaBlob(fresh.videoUrl);
         }
       } catch (error) {
         setFileError({
@@ -855,7 +970,14 @@ export function App() {
         return;
       }
     }
-    if (!ok) {
+    if (blob) {
+      deliverFetched({
+        key: `video-${record.id}`,
+        recordId: record.id,
+        files: [{ blob, filename }],
+        label: "视频",
+      });
+    } else {
       setFileError({
         id: record.id,
         msg: "下载失败，视频地址可能已失效，请重新解析一次",
@@ -866,17 +988,25 @@ export function App() {
 
   const saveClip = async (record: RecordView, clip: ClipView, index: number) => {
     const key = `clip-${record.id}-${index}`;
+    // Second tap (button now 「保存到图库」): deliver synchronously
+    // inside the gesture, as in downloadVideo.
+    const staged = preparedMap[key];
+    if (staged) {
+      deliverPrepared(staged);
+      return;
+    }
     if (savingKey != null) return;
     setSavingKey(key);
     setFileError(null);
+    setSaveNote(null);
     const filename = `${baseName(record.title, record.awemeId)}-视频${index + 1}.mp4`;
-    let ok = await fetchMediaWithRelay(clip.videoUrl, filename);
-    if (!ok) {
+    let blob = await fetchMediaBlob(clip.videoUrl);
+    if (!blob) {
       try {
         const fresh = await refreshMedia(record);
         const freshUrl = fresh.clips[index]?.videoUrl;
         if (freshUrl) {
-          ok = await fetchMediaWithRelay(freshUrl, filename);
+          blob = await fetchMediaBlob(freshUrl);
         }
       } catch (error) {
         setFileError({
@@ -885,7 +1015,14 @@ export function App() {
         });
       }
     }
-    if (!ok) {
+    if (blob) {
+      deliverFetched({
+        key,
+        recordId: record.id,
+        files: [{ blob, filename }],
+        label: `第 ${index + 1} 段视频`,
+      });
+    } else {
       setFileError({ id: record.id, msg: "保存失败，这段视频的地址可能已失效，请重新解析一次" });
     }
     setSavingKey(null);
@@ -893,38 +1030,73 @@ export function App() {
 
   const saveImage = async (record: RecordView, url: string, index: number) => {
     const key = `image-${record.id}-${index}`;
+    // Second tap (button now 「保存到图库」): deliver synchronously
+    // inside the gesture, as in downloadVideo.
+    const staged = preparedMap[key];
+    if (staged) {
+      deliverPrepared(staged);
+      return;
+    }
     if (savingKey != null) return;
     setSavingKey(key);
     setFileError(null);
-    const blob = await streamDownload(
-      `dl:${url}`,
-      url,
-      (b) => `${baseName(record.title, record.awemeId)}-${index + 1}.${imageExt(b.type)}`,
-    );
-    if (!blob) {
+    setSaveNote(null);
+    const blob = await fetchBlob(url);
+    if (blob) {
+      deliverFetched({
+        key,
+        recordId: record.id,
+        files: [
+          {
+            blob,
+            filename: `${baseName(record.title, record.awemeId)}-${index + 1}.${imageExt(blob.type)}`,
+          },
+        ],
+        label: `第 ${index + 1} 张图片`,
+      });
+    } else {
       setFileError({ id: record.id, msg: `第 ${index + 1} 张图片保存失败，请重试` });
     }
     setSavingKey(null);
   };
 
   const saveAllImages = async (record: RecordView) => {
+    const key = `images-all-${record.id}`;
+    // Second tap (button now 「保存到图库」): one share sheet
+    // delivers every staged image at once.
+    const staged = preparedMap[key];
+    if (staged) {
+      deliverPrepared(staged);
+      return;
+    }
     if (savingAll || savingKey != null) return;
     setSavingAll(true);
     setFileError(null);
+    setSaveNote(null);
+    const files: PreparedFile[] = [];
     let failed = 0;
     for (const [i, url] of record.images.entries()) {
-      setSavingAllLabel(`保存 ${i + 1}/${record.images.length} 张`);
-      const blob = await streamDownload(
-        `dl:${url}`,
-        url,
-        (b) => `${baseName(record.title, record.awemeId)}-${i + 1}.${imageExt(b.type)}`,
-      );
-      if (!blob) failed += 1;
-      // Small gap so the browser doesn't swallow rapid-fire downloads.
-      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      setSavingAllLabel(`下载 ${i + 1}/${record.images.length} 张`);
+      const blob = await fetchBlob(url);
+      if (blob) {
+        files.push({
+          blob,
+          filename: `${baseName(record.title, record.awemeId)}-${i + 1}.${imageExt(blob.type)}`,
+        });
+      } else {
+        failed += 1;
+      }
+    }
+    if (files.length > 0) {
+      deliverFetched({
+        key,
+        recordId: record.id,
+        files,
+        label: `${files.length} 张图片`,
+      });
     }
     if (failed > 0) {
-      setFileError({ id: record.id, msg: `${failed} 张图片保存失败，可以在图片里逐张保存` });
+      setFileError({ id: record.id, msg: `${failed} 张图片下载失败，可以在图片里逐张保存` });
     }
     setSavingAllLabel(null);
     setSavingAll(false);
@@ -1159,6 +1331,9 @@ export function App() {
             {fileError?.id === result.id && (
               <p role="alert" className="mt-3 text-sm text-[#ff6b8a]">{fileError.msg}</p>
             )}
+            {saveNote?.id === result.id && (
+              <p className="mt-3 text-sm text-[var(--dim)]">{saveNote.msg}</p>
+            )}
 
             {!isImages && result.videoUrl && (
               <>
@@ -1182,7 +1357,11 @@ export function App() {
                   className="btn-duotone mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
                 >
                   <IconDownload className="h-5 w-5" />
-                  {downloadingId === result.id ? dlLabel(urlProgress(result.videoUrl)) : "下载无水印视频"}
+                  {downloadingId === result.id
+                    ? dlLabel(urlProgress(result.videoUrl))
+                    : preparedMap[`video-${result.id}`]
+                      ? "保存到图库"
+                      : "下载无水印视频"}
                 </button>
 
                 <div className="mt-3 grid grid-cols-3 gap-2">
@@ -1272,6 +1451,7 @@ export function App() {
                       savingKey={savingKey}
                       copiedKey={copiedKey}
                       dlProgress={dlProgress}
+                      preparedMap={preparedMap}
                     />
                   )}
 
@@ -1285,6 +1465,7 @@ export function App() {
                             url={url}
                             index={i}
                             saving={savingKey === `image-${result.id}-${i}`}
+                            prepared={preparedMap[`image-${result.id}-${i}`] != null}
                             disabled={savingAll}
                             onSave={() => void saveImage(result, url, i)}
                             onNeedRepair={repairImages}
@@ -1308,7 +1489,11 @@ export function App() {
                           className="btn-duotone mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
                         >
                           <IconDownload className="h-5 w-5" />
-                          {savingAll ? (savingAllLabel ?? "保存中…") : `全部保存（${result.images.length} 张）`}
+                          {savingAll
+                            ? (savingAllLabel ?? "下载中…")
+                            : preparedMap[`images-all-${result.id}`]
+                              ? "保存到图库"
+                              : `全部下载（${result.images.length} 张）`}
                         </button>
                       )}
                     </div>
@@ -1463,6 +1648,9 @@ export function App() {
                 {fileError?.id === r.id && (
                   <p role="alert" className="mt-2 text-xs text-[#ff6b8a]">{fileError.msg}</p>
                 )}
+                {saveNote?.id === r.id && (
+                  <p className="mt-2 text-xs text-[var(--dim)]">{saveNote.msg}</p>
+                )}
                 <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-3">
                   {r.kind === "video" && r.videoUrl ? (
                     <button
@@ -1472,7 +1660,7 @@ export function App() {
                       disabled={downloadingId === r.id}
                       className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black disabled:opacity-50"
                     >
-                      <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : "下载视频"}
+                      <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存到图库" : "下载视频"}
                     </button>
                   ) : (
                     <button
