@@ -1190,9 +1190,19 @@ export function App() {
   };
 
   const pasteFromClipboard = async () => {
+    const focusInput = () => document.getElementById("share-input")?.focus();
+    // iOS WebKit never lets web pages read the clipboard via code, no
+    // matter what system/app permission the user granted — so a failed
+    // read there is not a permission problem. Point at the system paste
+    // callout (long-press the input) instead of sending the user to
+    // permission settings, which is a dead end.
+    const isIOS =
+      /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     // Some webviews (notably iOS) don't expose the async clipboard API
     // at all — say so plainly instead of failing silently.
     if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      focusInput();
       setInputError("当前浏览器不支持一键粘贴，请长按输入框手动粘贴");
       return;
     }
@@ -1202,16 +1212,17 @@ export function App() {
         setInput(text);
         setInputError(null);
         setParseError(null);
-        document.getElementById("share-input")?.focus();
+        focusInput();
       } else {
         setInputError("剪贴板是空的，先在抖音里点「分享 → 复制链接」");
       }
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "NotAllowedError") {
-        setInputError("浏览器拒绝了剪贴板读取权限，请允许剪贴板权限后再试，或长按输入框手动粘贴");
-      } else {
-        setInputError("读不到剪贴板，请长按输入框手动粘贴");
-      }
+    } catch {
+      focusInput();
+      setInputError(
+        isIOS
+          ? "iPhone 不支持一键粘贴，请长按输入框粘贴"
+          : "读不到剪贴板，请长按输入框手动粘贴",
+      );
     }
   };
 
