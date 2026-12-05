@@ -4,7 +4,7 @@
 
 这是从 Muse Space 版移植到 Cloudflare Pages 的版本，功能和界面与 Space 版一致，主要区别在存储方式（见下）。
 
-在线地址：https://douyin-downloader-3zk.pages.dev （Cloudflare Pages 绑定本仓库，push 到 main 自动部署）
+在线地址：https://dytool.pages.dev （Cloudflare Pages 绑定本仓库，push 到 main 自动部署）
 
 ## 架构
 
