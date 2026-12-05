@@ -36,6 +36,17 @@ function triggerDownload(url: string, filename: string) {
   a.remove();
 }
 
+/**
+ * Same-origin relay for a CDN media URL (see functions/api/video.ts):
+ * the douyinvod hosts send no CORS headers, so a direct browser fetch
+ * for downloading rejects — the relay streams it through this origin
+ * instead. Also used as the <video> preview source so playback gets a
+ * proper Douyin Referer and Range support for seeking.
+ */
+function mediaProxy(url: string): string {
+  return `/api/video?url=${encodeURIComponent(url)}`;
+}
+
 function baseName(title: string, awemeId: string): string {
   const cleaned = title
     .replace(/[\\/:*?"<>|\n\r]/g, " ")
@@ -246,7 +257,7 @@ function ClipPager({
             }
           }}
         >
-          <source src={clip.videoUrl} type="video/mp4" />
+          <source src={mediaProxy(clip.videoUrl)} type="video/mp4" />
         </video>
         {duration != null && (
           <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/65 px-1.5 py-0.5 text-xs font-medium text-white">
@@ -805,18 +816,35 @@ export function App() {
     }
   };
 
+  /**
+   * One download attempt for a media URL, keeping the button's
+   * progress keyed to the original URL: try the CDN directly first
+   * (fastest when it happens to allow it), then the same-origin
+   * relay — the douyinvod hosts send no CORS headers, so the direct
+   * fetch usually rejects even for a perfectly fresh link, and the
+   * relay is what actually delivers the file.
+   */
+  const fetchMediaWithRelay = async (
+    url: string,
+    filename: string,
+  ): Promise<boolean> => {
+    if (await fetchToDownload(url, filename)) return true;
+    const blob = await streamDownload(`dl:${url}`, mediaProxy(url), filename);
+    return blob != null;
+  };
+
   const downloadVideo = async (record: RecordView) => {
     if (downloadingId != null || !record.videoUrl) return;
     setDownloadingId(record.id);
     setFileError(null);
     const filename = `${baseName(record.title, record.awemeId)}.mp4`;
-    let ok = await fetchToDownload(record.videoUrl, filename);
+    let ok = await fetchMediaWithRelay(record.videoUrl, filename);
     if (!ok) {
       // Signed CDN URLs expire; ask the server for a fresh one and retry once.
       try {
         const fresh = await refreshMedia(record);
         if (fresh.videoUrl) {
-          ok = await fetchToDownload(fresh.videoUrl, filename);
+          ok = await fetchMediaWithRelay(fresh.videoUrl, filename);
         }
       } catch (error) {
         setFileError({
@@ -842,13 +870,13 @@ export function App() {
     setSavingKey(key);
     setFileError(null);
     const filename = `${baseName(record.title, record.awemeId)}-视频${index + 1}.mp4`;
-    let ok = await fetchToDownload(clip.videoUrl, filename);
+    let ok = await fetchMediaWithRelay(clip.videoUrl, filename);
     if (!ok) {
       try {
         const fresh = await refreshMedia(record);
         const freshUrl = fresh.clips[index]?.videoUrl;
         if (freshUrl) {
-          ok = await fetchToDownload(freshUrl, filename);
+          ok = await fetchMediaWithRelay(freshUrl, filename);
         }
       } catch (error) {
         setFileError({
@@ -1143,7 +1171,7 @@ export function App() {
                     poster={result.coverUrl ?? undefined}
                     className="max-h-[60vh] w-full"
                   >
-                    <source src={result.videoUrl} type="video/mp4" />
+                    <source src={mediaProxy(result.videoUrl)} type="video/mp4" />
                   </video>
                 </div>
 
@@ -1168,7 +1196,7 @@ export function App() {
                   </button>
                   {result.musicUrl ? (
                     <a
-                      href={result.musicUrl}
+                      href={mediaProxy(result.musicUrl)}
                       download
                       className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                     >
@@ -1291,7 +1319,7 @@ export function App() {
                 <div className="mt-4 grid grid-cols-2 gap-2">
                   {result.musicUrl ? (
                     <a
-                      href={result.musicUrl}
+                      href={mediaProxy(result.musicUrl)}
                       download
                       className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                     >

@@ -6,7 +6,11 @@
 //   rewritten to the /api/image proxy (Douyin's image CDN sends no CORS
 //   headers and its JPEGs can carry ICC profiles some phone webviews
 //   refuse to render — the proxy fixes both). Video / clip URLs stay
-//   direct: douyinvod serves CORS * and the browser downloads from it.
+//   direct in the record (so 「复制直链」 hands out the real CDN link),
+//   but the client plays and downloads them through the /api/video
+//   relay: douyinvod sends no CORS headers either, so a direct browser
+//   fetch rejects — an earlier version assumed CORS * and every video
+//   download failed with a misleading "link expired" message.
 
 export const UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
