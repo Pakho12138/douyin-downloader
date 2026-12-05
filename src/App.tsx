@@ -57,7 +57,7 @@ function isTouchDevice(): boolean {
  *   to the browser's own download manager: it lands in Files, not the
  *   photo library, and Safari shows it downloading all over again.
  * So: first tap fetches the bytes once (progress on the button) and
- * the label switches to 「保存到图库」; the second tap is a new
+ * the label switches to 「保存」; the second tap is a new
  * gesture, so the share call inside its handler goes through and the
  * user saves to the library from the system sheet. The bytes are
  * never transferred twice.
@@ -150,6 +150,16 @@ function imageExt(contentType: string): string {
   if (contentType.includes("webp")) return "webp";
   if (contentType.includes("gif")) return "gif";
   return "jpg";
+}
+
+/** Music filenames take their extension from the fetched blob's
+ *  content type — music URLs often carry no suffix at all; anything
+ *  unrecognised (or a missing type) falls back to .mp3. */
+function audioExt(contentType: string): string {
+  if (contentType.includes("mp4") || contentType.includes("m4a") || contentType.includes("aac")) return "m4a";
+  if (contentType.includes("ogg")) return "ogg";
+  if (contentType.includes("wav")) return "wav";
+  return "mp3";
 }
 
 /* ---------- icons ---------- */
@@ -372,7 +382,7 @@ function ClipPager({
             <ButtonProgressFill progress={dlProgress[`dl:${clip.videoUrl}`]} />
           )}
           <span className="relative inline-flex items-center gap-1.5">
-            <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : preparedMap[saveKey] ? "保存到图库" : "保存视频"}
+            <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : preparedMap[saveKey] ? "保存" : "保存视频"}
           </span>
         </button>
       </div>
@@ -470,7 +480,7 @@ function ImageCell({
         }`}
       >
         <IconDownload className="h-4 w-4" />
-        {prepared ? "保存到图库" : saving ? "保存中…" : `保存第 ${index + 1} 张`}
+        {prepared ? "保存" : saving ? "保存中…" : `保存第 ${index + 1} 张`}
       </button>
     </figure>
   );
@@ -672,6 +682,7 @@ function CaptionBlock({
 /* ---------- app ---------- */
 
 type ResultTab = "video" | "images";
+type PreviewMode = "video" | "audio";
 
 export function App() {
   const queryClient = useQueryClient();
@@ -682,7 +693,7 @@ export function App() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [fileError, setFileError] = useState<{ id: number; msg: string } | null>(null);
   // Files fetched and staged on their buttons, awaiting the
-  // 「保存到图库」 tap that delivers them via the system share sheet.
+  // 「保存」 tap that delivers them via the system share sheet.
   const [preparedMap, setPreparedMap] = useState<Record<string, PreparedSave>>({});
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
@@ -692,6 +703,10 @@ export function App() {
   // download again re-saves from memory instead of re-transferring.
   const blobCacheRef = useRef(new Map<string, Blob>());
   const [tab, setTab] = useState<ResultTab>("video");
+  // Video-result preview: the video player, or — after tapping
+  // 「背景音乐」 — the audio preview in the same spot. Reset to
+  // "video" whenever a (different) record is opened.
+  const [previewMode, setPreviewMode] = useState<PreviewMode>("video");
   const [confirmClear, setConfirmClear] = useState(false);
   const [view, setView] = useState<"home" | "history">("home");
 
@@ -703,6 +718,7 @@ export function App() {
   const openResult = (record: RecordView) => {
     setResult(record);
     setFileError(null);
+    setPreviewMode("video");
     setTab(record.kind === "images" && record.clips.length === 0 ? "images" : "video");
   };
 
@@ -842,7 +858,7 @@ export function App() {
   /** Browser-download delivery, one anchor click per file. Only used
    *  where that is the right outcome: desktop, or as the share
    *  sheet's fallback. The staged state is kept afterwards — the
-   *  button stays 「保存到图库」 and another tap delivers again. */
+   *  button stays 「保存」 and another tap delivers again. */
   const finishWithAnchor = (p: PreparedSave) => {
     p.files.forEach((f, i) => {
       window.setTimeout(() => {
@@ -855,7 +871,7 @@ export function App() {
 
   const stagePrepared = (p: PreparedSave) => {
     // Merge per key — never replace the whole map, or an item staged
-    // earlier would lose its 「保存到图库」 state.
+    // earlier would lose its 「保存」 state.
     setPreparedMap((cur) => ({ ...cur, [p.key]: p }));
   };
 
@@ -871,14 +887,14 @@ export function App() {
   };
 
   /**
-   * The 「保存到图库」 tap handler. NOT async up to the share call:
+   * The 「保存」 tap handler. NOT async up to the share call:
    * the Files are built and `navigator.share` is invoked
    * synchronously inside the tap, while the gesture's activation is
    * alive — that is what makes the iOS system sheet actually open,
    * with 「存储视频」/「存储图像」 writing straight to the photo
    * library. The promise only reports on the sheet itself: resolving
    * does NOT prove the file reached the library, so no "已保存"
-   * claim is shown and the button stays 「保存到图库」; dismissing
+   * claim is shown and the button stays 「保存」; dismissing
    * the sheet (AbortError) is silent too — no prompt either way.
    * (Deliberate deviation from the Space version, which showed
    * 「已取消保存」; the user asked for no prompt on cancel.)
@@ -909,7 +925,7 @@ export function App() {
         // library is unknowable from the page, so nothing is claimed
         // either way — and a cancel is deliberately silent too (the
         // user asked for no prompt); the button simply stays
-        // 「保存到图库」 for another tap.
+        // 「保存」 for another tap.
       },
       (error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") {
@@ -976,7 +992,7 @@ export function App() {
   };
 
   const downloadVideo = async (record: RecordView) => {
-    // Second tap on this button, now labelled 「保存到图库」: deliver
+    // Second tap on this button, now labelled 「保存」: deliver
     // the staged file. deliverPrepared runs before any await so the
     // share call stays inside this tap's gesture activation.
     const staged = preparedMap[`video-${record.id}`];
@@ -1033,9 +1049,78 @@ export function App() {
     setDownloadingId(null);
   };
 
+  /**
+   * The audio-mode twin of downloadVideo: same fetch → stage →
+   * 「保存」 pipeline (via fetchMediaBlob, so the music goes through
+   * the same-origin relay when the CDN refuses a direct fetch), but
+   * staged under its own `music-${id}` key so the video's staged
+   * state is never displaced — switching preview modes back and
+   * forth keeps both. The music's size is unknown (the record's
+   * sizeBytes is the VIDEO's), so progress starts with a null total
+   * and the button label runs on elapsed seconds until the fetch
+   * itself reports a real total.
+   */
+  const downloadMusic = async (record: RecordView) => {
+    // Second tap on this button, now labelled 「保存」: deliver the
+    // staged file synchronously inside the gesture, as in
+    // downloadVideo.
+    const staged = preparedMap[`music-${record.id}`];
+    if (staged) {
+      deliverPrepared(staged);
+      return;
+    }
+    if (downloadingId != null || !record.musicUrl) return;
+    setDownloadingId(record.id);
+    setFileError(null);
+    setDlProgress((prev) => ({
+      ...prev,
+      [`dl:${record.musicUrl}`]: {
+        received: 0,
+        total: null,
+        elapsedSec: 0,
+      },
+    }));
+    let blob = await fetchMediaBlob(record.musicUrl);
+    if (!blob) {
+      // Signed CDN URLs expire; ask the server for a fresh one and retry once.
+      try {
+        const fresh = await refreshMedia(record);
+        if (fresh.musicUrl) {
+          blob = await fetchMediaBlob(fresh.musicUrl);
+        }
+      } catch (error) {
+        setFileError({
+          id: record.id,
+          msg: error instanceof Error ? error.message : "下载失败，请重试",
+        });
+        setDownloadingId(null);
+        return;
+      }
+    }
+    if (blob) {
+      deliverFetched({
+        key: `music-${record.id}`,
+        recordId: record.id,
+        files: [
+          {
+            blob,
+            filename: `${baseName(record.title, record.awemeId)}-背景音乐.${audioExt(blob.type)}`,
+          },
+        ],
+        label: "背景音乐",
+      });
+    } else {
+      setFileError({
+        id: record.id,
+        msg: "下载失败，音乐地址可能已失效，请重新解析一次",
+      });
+    }
+    setDownloadingId(null);
+  };
+
   const saveClip = async (record: RecordView, clip: ClipView, index: number) => {
     const key = `clip-${record.id}-${index}`;
-    // Second tap (button now 「保存到图库」): deliver synchronously
+    // Second tap (button now 「保存」): deliver synchronously
     // inside the gesture, as in downloadVideo.
     const staged = preparedMap[key];
     if (staged) {
@@ -1076,7 +1161,7 @@ export function App() {
 
   const saveImage = async (record: RecordView, url: string, index: number) => {
     const key = `image-${record.id}-${index}`;
-    // Second tap (button now 「保存到图库」): deliver synchronously
+    // Second tap (button now 「保存」): deliver synchronously
     // inside the gesture, as in downloadVideo.
     const staged = preparedMap[key];
     if (staged) {
@@ -1107,7 +1192,7 @@ export function App() {
 
   const saveAllImages = async (record: RecordView) => {
     const key = `images-all-${record.id}`;
-    // Second tap (button now 「保存到图库」): one share sheet
+    // Second tap (button now 「保存」): one share sheet
     // delivers every staged image at once.
     const staged = preparedMap[key];
     if (staged) {
@@ -1399,55 +1484,102 @@ export function App() {
 
             {!isImages && result.videoUrl && (
               <>
-                <div className="mt-4 overflow-hidden rounded-2xl bg-black">
-                  <video
-                    key={result.id}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    poster={result.coverUrl ?? undefined}
-                    className="max-h-[60vh] w-full"
-                  >
-                    <source src={mediaProxy(result.videoUrl)} type="video/mp4" />
-                  </video>
-                </div>
+                {previewMode === "audio" && result.musicUrl ? (
+                  <div className="mt-4 overflow-hidden rounded-2xl bg-black">
+                    <div className="flex flex-col items-center gap-3 px-4 py-6">
+                      <StoredThumb
+                        recordId={result.id}
+                        kind="cover"
+                        src={result.coverUrl}
+                        alt="封面"
+                        className="h-36 w-36 rounded-2xl object-cover"
+                      />
+                      <p className="inline-flex items-center gap-1.5 text-sm text-white/70">
+                        <IconMusic className="h-4 w-4" /> 背景音乐
+                      </p>
+                      <audio
+                        key={`audio-${result.id}`}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={mediaProxy(result.musicUrl)}
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-4 overflow-hidden rounded-2xl bg-black">
+                    <video
+                      key={result.id}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      poster={result.coverUrl ?? undefined}
+                      className="max-h-[60vh] w-full"
+                    >
+                      <source src={mediaProxy(result.videoUrl)} type="video/mp4" />
+                    </video>
+                  </div>
+                )}
 
                 <button
                   type="button"
-                  onClick={() => void downloadVideo(result)}
+                  onClick={() =>
+                    previewMode === "audio"
+                      ? void downloadMusic(result)
+                      : void downloadVideo(result)
+                  }
                   disabled={downloadingId === result.id}
                   className="btn-duotone relative mt-4 flex w-full items-center justify-center gap-2 overflow-hidden rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
                 >
                   {downloadingId === result.id && (
-                    <ButtonProgressFill progress={urlProgress(result.videoUrl)} />
+                    <ButtonProgressFill
+                      progress={urlProgress(previewMode === "audio" ? result.musicUrl : result.videoUrl)}
+                    />
                   )}
                   <span className="relative inline-flex items-center gap-2">
                     <IconDownload className="h-5 w-5" />
                     {downloadingId === result.id
-                      ? dlLabel(urlProgress(result.videoUrl))
-                      : preparedMap[`video-${result.id}`]
-                        ? "保存到图库"
-                        : "下载无水印视频"}
+                      ? dlLabel(urlProgress(previewMode === "audio" ? result.musicUrl : result.videoUrl))
+                      : previewMode === "audio"
+                        ? preparedMap[`music-${result.id}`]
+                          ? "保存"
+                          : "下载背景音乐"
+                        : preparedMap[`video-${result.id}`]
+                          ? "保存"
+                          : "下载无水印视频"}
                   </span>
                 </button>
 
                 <div className="mt-3 grid grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={() => copyText("main-video", result.videoUrl ?? "")}
+                    onClick={() =>
+                      previewMode === "audio"
+                        ? void copyText("main-music", result.musicUrl ?? "")
+                        : void copyText("main-video", result.videoUrl ?? "")
+                    }
                     className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                   >
                     <IconLink className="h-4 w-4 shrink-0" />
-                    <span className="inline-block min-w-[4em] text-center">{copiedKey === "main-video" ? "已复制" : "复制直链"}</span>
+                    <span className="inline-block min-w-[4em] text-center">{copiedKey === (previewMode === "audio" ? "main-music" : "main-video") ? "已复制" : "复制直链"}</span>
                   </button>
                   {result.musicUrl ? (
-                    <a
-                      href={mediaProxy(result.musicUrl)}
-                      download
+                    <button
+                      type="button"
+                      onClick={() => setPreviewMode(previewMode === "audio" ? "video" : "audio")}
                       className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                     >
-                      <IconMusic className="h-4 w-4" /> 背景音乐
-                    </a>
+                      {previewMode === "audio" ? (
+                        <>
+                          <IconPlay className="h-4 w-4" /> 视频
+                        </>
+                      ) : (
+                        <>
+                          <IconMusic className="h-4 w-4" /> 背景音乐
+                        </>
+                      )}
+                    </button>
                   ) : (
                     <span className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm text-[var(--dim)] opacity-50">
                       <IconMusic className="h-4 w-4" /> 无音乐
@@ -1556,7 +1688,7 @@ export function App() {
                         >
                           <IconDownload className="h-5 w-5" />
                           {preparedMap[`images-all-${result.id}`]
-                            ? "保存到图库"
+                            ? "保存"
                             : savingAll
                               ? "保存中…"
                               : `全部保存（${result.images.length} 张）`}
@@ -1710,7 +1842,7 @@ export function App() {
                         <ButtonProgressFill progress={urlProgress(r.videoUrl)} />
                       )}
                       <span className="relative inline-flex items-center gap-1.5">
-                        <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存到图库" : "下载视频"}
+                        <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存" : "下载视频"}
                       </span>
                     </button>
                   ) : (
