@@ -1,0 +1,1492 @@
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, type RecordView } from "./api";
+import { StoredThumb } from "./StoredThumb";
+
+type ClipView = RecordView["clips"][number];
+
+/* ---------- helpers ---------- */
+
+function fmtCount(n: number | null): string {
+  if (n == null) return "—";
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(1).replace(/\.0$/, "")}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1).replace(/\.0$/, "")}万`;
+  return String(n);
+}
+
+function fmtDuration(sec: number | null): string {
+  if (sec == null || !Number.isFinite(sec)) return "—";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function fmtDate(iso: string): string {
+  const d = new Date(iso);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function triggerDownload(url: string, filename: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function baseName(title: string, awemeId: string): string {
+  const cleaned = title
+    .replace(/[\\/:*?"<>|\n\r]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+  return cleaned || `douyin-${awemeId}`;
+}
+
+/* ---------- download progress (shown on the download button itself) ---------- */
+
+interface DlProgress {
+  received: number;
+  total: number | null;
+  elapsedSec: number;
+}
+
+function fmtMB(bytes: number): string {
+  return (bytes / 1_048_576).toFixed(1);
+}
+
+/**
+ * Button label while a download streams in: coarse, real byte counts
+ * counted as chunks arrive — 「下载中 X/Y MB · N%」 when the total is
+ * known, elapsed seconds when it is not. No separate progress bar and
+ * no size line under the button; the button text is the progress.
+ */
+function dlLabel(p: DlProgress | undefined, verb = "下载中"): string {
+  if (!p) return `${verb}…`;
+  if (p.total && p.total > 0) {
+    const pct = Math.min(100, Math.floor((p.received / p.total) * 100));
+    return `${verb} ${fmtMB(p.received)}/${fmtMB(p.total)} MB · ${pct}%`;
+  }
+  return `${verb} ${fmtMB(p.received)} MB · ${Math.floor(p.elapsedSec)}s`;
+}
+
+function imageExt(contentType: string): string {
+  if (contentType.includes("png")) return "png";
+  if (contentType.includes("webp")) return "webp";
+  if (contentType.includes("gif")) return "gif";
+  return "jpg";
+}
+
+/* ---------- icons ---------- */
+
+function IconDownload({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3v12" /><path d="m6.5 10.5 5.5 5.5 5.5-5.5" /><path d="M4 20h16" />
+    </svg>
+  );
+}
+function IconLink({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M10 14a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" /><path d="M14 10a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
+    </svg>
+  );
+}
+function IconTrash({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 7h16" /><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" /><path d="M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+    </svg>
+  );
+}
+function IconMusic({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" />
+    </svg>
+  );
+}
+function IconPaste({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+    </svg>
+  );
+}
+function IconHeart({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 21s-7.5-4.9-10-9.3C.4 8.6 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.4 5c3.4 0 5.3 3.6 3.6 6.7C19.5 16.1 12 21 12 21Z" transform="scale(0.92) translate(1 0)" />
+    </svg>
+  );
+}
+function IconComment({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5Z" />
+    </svg>
+  );
+}
+function IconStar({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="m12 2.5 2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9 2.9-6Z" />
+    </svg>
+  );
+}
+function IconShare({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M13 5.5 20 12l-7 6.5v-4C7 14.5 4.5 17 3 19c0-6 3.5-10 10-11V5.5Z" />
+    </svg>
+  );
+}
+function IconPlay({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="3" /><path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+function IconImage({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="3" /><circle cx="9" cy="10" r="1.6" /><path d="m4 18 5.5-5.5 3 3L17 11l3 3" />
+    </svg>
+  );
+}
+function IconChevron({ className, dir }: { className?: string; dir: "left" | "right" }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {dir === "left" ? <path d="m14.5 5.5-6.5 6.5 6.5 6.5" /> : <path d="m9.5 5.5 6.5 6.5-6.5 6.5" />}
+    </svg>
+  );
+}
+function IconHistory({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4.6 5.6A9 9 0 1 1 3 12" /><path d="M3 3v4h4" /><path d="M12 7.5V12l3 2" />
+    </svg>
+  );
+}
+function IconCopy({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+function IconAlert({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" /><path d="M12 7.5V13" /><path d="M12 16.2h.01" />
+    </svg>
+  );
+}
+function IconRefresh({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3v4h-4" />
+    </svg>
+  );
+}
+
+/* ---------- clip pager (视频 tab) ---------- */
+
+function ClipPager({
+  record,
+  onSaveClip,
+  onCopyLink,
+  savingKey,
+  copiedKey,
+  dlProgress,
+}: {
+  record: RecordView;
+  onSaveClip: (record: RecordView, clip: ClipView, index: number) => void;
+  onCopyLink: (key: string, url: string) => void;
+  savingKey: string | null;
+  copiedKey: string | null;
+  dlProgress: Record<string, DlProgress>;
+}) {
+  const clips = record.clips;
+  const [index, setIndex] = useState(0);
+  const [durations, setDurations] = useState<Record<number, number>>({});
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    setIndex(0);
+    setDurations({});
+  }, [record.id]);
+
+  const safeIndex = Math.min(index, Math.max(0, clips.length - 1));
+  const clip = clips[safeIndex];
+  if (!clip) return null;
+  const copyKey = `clip-${safeIndex}`;
+  const saveKey = `clip-${record.id}-${safeIndex}`;
+  const duration = durations[safeIndex];
+
+  return (
+    <div>
+      <div className="relative overflow-hidden rounded-2xl bg-black">
+        <video
+          ref={videoRef}
+          key={`${record.id}-${safeIndex}`}
+          controls
+          playsInline
+          preload="metadata"
+          poster={clip.posterUrl ?? undefined}
+          className="max-h-[60vh] w-full"
+          onLoadedMetadata={(e) => {
+            const d = e.currentTarget.duration;
+            if (Number.isFinite(d)) {
+              setDurations((prev) => ({ ...prev, [safeIndex]: d }));
+            }
+          }}
+        >
+          <source src={clip.videoUrl} type="video/mp4" />
+        </video>
+        {duration != null && (
+          <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/65 px-1.5 py-0.5 text-xs font-medium text-white">
+            {fmtDuration(duration)}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-3 flex items-stretch gap-2">
+        <button
+          type="button"
+          onClick={() => onCopyLink(copyKey, clip.videoUrl)}
+          className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+        >
+          <IconCopy className="h-4 w-4 shrink-0" />
+          <span className="inline-block min-w-[4em] text-center">{copiedKey === copyKey ? "已复制" : "复制链接"}</span>
+        </button>
+        <div className="inline-flex h-11 items-center gap-1 rounded-full border border-[var(--border)] px-1.5">
+          <button
+            type="button"
+            aria-label="上一段"
+            disabled={safeIndex === 0}
+            onClick={() => setIndex(safeIndex - 1)}
+            className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
+          >
+            <IconChevron dir="left" className="h-5 w-5" />
+          </button>
+          <span className="min-w-10 text-center text-sm font-semibold tabular-nums">
+            {safeIndex + 1}<span className="text-[var(--dim)]"> / {clips.length}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="下一段"
+            disabled={safeIndex >= clips.length - 1}
+            onClick={() => setIndex(safeIndex + 1)}
+            className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
+          >
+            <IconChevron dir="right" className="h-5 w-5" />
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={() => onSaveClip(record, clip, safeIndex)}
+          disabled={savingKey === saveKey}
+          className="btn-duotone inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
+        >
+          <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : "保存视频"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- image cell (图片 tab) ---------- */
+
+function ImageCell({
+  record,
+  url,
+  index,
+  saving,
+  disabled,
+  onSave,
+  onNeedRepair,
+  progress,
+}: {
+  record: RecordView;
+  url: string;
+  index: number;
+  saving: boolean;
+  disabled: boolean;
+  onSave: () => void;
+  onNeedRepair: (record: RecordView) => Promise<unknown>;
+  progress?: DlProgress;
+}) {
+  const [src, setSrc] = useState(url);
+  const [bust, setBust] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const repairTriedRef = useRef(false);
+
+  useEffect(() => {
+    setSrc(url);
+    setBust(0);
+    setFailed(false);
+    repairTriedRef.current = false;
+  }, [url, record.id]);
+
+  const displaySrc =
+    bust > 0 ? `${src}${src.includes("?") ? "&" : "?"}cb=${bust}` : src;
+
+  const handleError = () => {
+    if (!repairTriedRef.current) {
+      // First failure: ask the server to re-parse this post — signed
+      // image URLs expire, and the record then re-renders with fresh
+      // proxy URLs. If the URL comes back unchanged, retry the same
+      // one cache-busted.
+      repairTriedRef.current = true;
+      void onNeedRepair(record).then(() => {
+        setBust((b) => b + 1);
+      });
+    } else {
+      setFailed(true);
+    }
+  };
+
+  const retry = () => {
+    setFailed(false);
+    repairTriedRef.current = false;
+    void onNeedRepair(record);
+    setBust((b) => b + 1);
+  };
+
+  return (
+    <figure className="overflow-hidden rounded-2xl bg-[var(--surface-2)]">
+      {failed ? (
+        <div className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-2 px-3 text-center">
+          <IconImage className="h-8 w-8 text-[var(--dim)]" />
+          <p className="text-xs text-[var(--dim)]">第 {index + 1} 张加载失败</p>
+          <button
+            type="button"
+            onClick={retry}
+            className="inline-flex h-9 items-center rounded-full border border-[var(--border)] px-3.5 text-xs font-medium active:bg-[var(--border)]"
+          >
+            重新加载
+          </button>
+        </div>
+      ) : (
+        <img
+          src={displaySrc}
+          alt={`第 ${index + 1} 张图片`}
+          loading="lazy"
+          onError={handleError}
+          className="aspect-[3/4] w-full object-cover"
+        />
+      )}
+      <button
+        type="button"
+        onClick={onSave}
+        disabled={saving || disabled}
+        className="flex h-10 w-full items-center justify-center gap-1.5 text-sm font-medium active:bg-[var(--border)] disabled:opacity-50"
+      >
+        <IconDownload className="h-4 w-4" />
+        {saving ? dlLabel(progress, "保存中") : `保存第 ${index + 1} 张`}
+      </button>
+    </figure>
+  );
+}
+
+/* ---------- parse progress ---------- */
+
+/**
+ * Staged progress while a parse runs. The stages follow the server's
+ * actual pipeline (resolve link → fetch clips/images → build result),
+ * advanced by elapsed time, with a live second counter so a slow
+ * upstream never looks like a frozen page.
+ */
+function ParseProgress() {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsed((Date.now() - started) / 1000);
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, []);
+  const stage =
+    elapsed < 2.5
+      ? "正在解析链接，识别作品…"
+      : elapsed < 8
+        ? "正在获取视频片段和图片…"
+        : "正在整理封面和图片，马上就好…";
+  return (
+    <div role="status" className="mt-3 text-center">
+      <p className="text-sm text-[var(--dim)]">{stage}</p>
+      <p className="mt-1 text-xs text-[var(--dim)] tabular-nums">
+        已用 {elapsed.toFixed(1)} 秒
+      </p>
+    </div>
+  );
+}
+
+/* ---------- history loading skeleton ---------- */
+
+function HistorySkeletonCard({ index }: { index: number }) {
+  // Vary title widths so the list doesn't look like identical stamped rows.
+  const titleWidths = ["w-[92%]", "w-[78%]", "w-[86%]", "w-[70%]"];
+  const metaWidths = ["w-[62%]", "w-[54%]", "w-[68%]", "w-[48%]"];
+  const titleW = titleWidths[index % titleWidths.length];
+  const metaW = metaWidths[index % metaWidths.length];
+  return (
+    <li
+      aria-hidden="true"
+      className="rounded-3xl bg-[var(--surface)] p-3"
+      style={{ opacity: 1 - index * 0.12, "--shimmer-delay": `${index * 0.18}s` } as CSSProperties}
+    >
+      <div className="flex w-full items-center gap-3">
+        <div className="skeleton-block h-16 w-12 shrink-0 rounded-xl" />
+        <div className="min-w-0 flex-1 space-y-2 py-0.5">
+          <div className={`skeleton-block h-3.5 rounded-full ${titleW}`} />
+          <div className="skeleton-block h-3.5 w-[46%] rounded-full" />
+          <div className={`skeleton-block h-2.5 rounded-full ${metaW}`} />
+          <div className="skeleton-block h-2.5 w-[82%] rounded-full opacity-70" />
+        </div>
+      </div>
+      <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-3">
+        <div className="skeleton-block h-10 flex-1 rounded-full" />
+        <div className="skeleton-block h-10 w-28 shrink-0 rounded-full" />
+        <div className="skeleton-block h-10 w-10 shrink-0 rounded-full" />
+      </div>
+    </li>
+  );
+}
+
+function HistoryError({
+  onRetry,
+  isRetrying,
+  onBack,
+}: {
+  onRetry: () => void;
+  isRetrying: boolean;
+  onBack: () => void;
+}) {
+  return (
+    <div
+      role="alert"
+      className="history-error-card mt-4 rounded-3xl border border-[rgba(254,44,85,0.22)] bg-[var(--surface)] px-5 py-9 text-center"
+    >
+      <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[rgba(254,44,85,0.12)] text-[#ff6b8a] ring-1 ring-inset ring-[rgba(254,44,85,0.28)]">
+        <IconAlert className="h-7 w-7" />
+      </div>
+      <h3 className="mt-4 text-base font-semibold">历史加载失败</h3>
+      <p className="mx-auto mt-1.5 max-w-[280px] text-sm leading-relaxed text-[var(--dim)]">
+        网络或服务暂时异常，记录没有丢失，检查网络后重试即可恢复。
+      </p>
+      <div className="mt-6 flex items-center justify-center gap-2">
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={isRetrying}
+          aria-label="重试加载历史"
+          className="btn-duotone inline-flex h-11 w-[136px] shrink-0 items-center justify-center gap-2 rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-60"
+        >
+          <IconRefresh className={`h-4 w-4 shrink-0 ${isRetrying ? "animate-spin" : ""}`} />
+          <span className="inline-block min-w-[4em] text-center">
+            {isRetrying ? "重试中…" : "点击重试"}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex h-11 shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-5 text-sm font-medium active:bg-[var(--surface-2)]"
+        >
+          返回解析
+        </button>
+      </div>
+      <p className="mt-4 text-xs text-[var(--dim)]">如果多次重试仍失败，稍等片刻再进历史页</p>
+    </div>
+  );
+}
+
+function HistoryLoading() {
+  return (
+    <div role="status" aria-label="正在加载解析历史" className="mt-4">
+      <div className="flex items-center justify-center gap-2.5 pb-1 pt-1">
+        <span className="flex items-end gap-1" aria-hidden="true">
+          <span className="skeleton-dot block h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+          <span className="skeleton-dot block h-1.5 w-1.5 rounded-full bg-[var(--accent-red)]" />
+          <span className="skeleton-dot block h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+        </span>
+        <p className="text-sm text-[var(--dim)]">正在加载解析历史</p>
+      </div>
+      <ul className="mt-3 space-y-2">
+        {[0, 1, 2, 3].map((i) => (
+          <HistorySkeletonCard key={i} index={i} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/* ---------- full caption textbox ---------- */
+
+function CaptionTextBox({
+  id,
+  title,
+  rows: rowsProp,
+}: {
+  id: string;
+  title: string;
+  rows?: number;
+}) {
+  const lineBreaks = title.split("\n").length - 1;
+  const estimatedRows = Math.ceil(title.length / 28) + lineBreaks;
+  const rows = rowsProp ?? Math.min(12, Math.max(4, estimatedRows));
+  return (
+    <textarea
+      id={id}
+      readOnly
+      value={title}
+      rows={rows}
+      aria-label="完整文案"
+      onFocus={(e) => e.currentTarget.select()}
+      className="w-full resize-y rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-3 text-sm leading-relaxed text-[var(--text)] outline-none selection:bg-[rgba(37,244,238,0.25)] focus:border-[var(--accent)]"
+    />
+  );
+}
+
+/* ---------- full caption block (textbox + the one copy button under it) ---------- */
+
+function CaptionBlock({
+  record,
+  copied,
+  onCopy,
+}: {
+  record: RecordView;
+  copied: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="mt-4">
+      <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
+        <label htmlFor={`full-caption-${record.id}`} className="text-sm font-medium">
+          完整文案
+        </label>
+        <span className="text-xs text-[var(--dim)]">
+          {record.title.length} 字 · 点击框内可全选
+        </span>
+      </div>
+      <CaptionTextBox id={`full-caption-${record.id}`} title={record.title} />
+      <button
+        type="button"
+        onClick={onCopy}
+        className="mt-2.5 inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+      >
+        <IconCopy className="h-4 w-4 shrink-0" />
+        <span className="inline-block min-w-[4em] text-center">{copied ? "已复制" : "复制文案"}</span>
+      </button>
+    </div>
+  );
+}
+
+/* ---------- app ---------- */
+
+type ResultTab = "video" | "images";
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [input, setInput] = useState("");
+  const [inputError, setInputError] = useState<string | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [result, setResult] = useState<RecordView | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<{ id: number; msg: string } | null>(null);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [savingAll, setSavingAll] = useState(false);
+  const [savingAllLabel, setSavingAllLabel] = useState<string | null>(null);
+  const [dlProgress, setDlProgress] = useState<Record<string, DlProgress>>({});
+  // Blobs already fetched in this page session, keyed by URL: tapping
+  // download again re-saves from memory instead of re-transferring.
+  const blobCacheRef = useRef(new Map<string, Blob>());
+  const [tab, setTab] = useState<ResultTab>("video");
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [view, setView] = useState<"home" | "history">("home");
+
+  const history = useQuery({
+    queryKey: ["history"],
+    queryFn: () => api.listHistory({ limit: 100 }),
+  });
+
+  const openResult = (record: RecordView) => {
+    setResult(record);
+    setFileError(null);
+    setTab(record.kind === "images" && record.clips.length === 0 ? "images" : "video");
+  };
+
+  const openFromHistory = (record: RecordView) => {
+    // Bring the link this record was parsed from back into the parse
+    // box, so it can be re-parsed or copied straight from there.
+    setInput(record.sourceUrl);
+    setInputError(null);
+    setParseError(null);
+    openResult(record);
+    setView("home");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const parse = useMutation({
+    mutationFn: (text: string) => api.parseVideo({ text }),
+    onSuccess: (data) => {
+      openResult(data.record);
+      setParseError(null);
+      queryClient.invalidateQueries({ queryKey: ["history"] });
+    },
+    onError: (error) => {
+      setParseError(error instanceof Error ? error.message : "解析失败，请重试");
+    },
+  });
+
+  /**
+   * Single streaming download, speed first (final spec, 2026-12-05):
+   * one fetch, body read chunk-by-chunk in a single pass — never
+   * split into ranged/chunked requests. Bytes are counted as they
+   * arrive and the progress is reported coarsely (on percent / 0.1MB
+   * / 300ms changes) onto the download button itself via dlProgress.
+   * The finished blob is cached in memory for this page session, so
+   * downloading the same item again does not re-transfer it.
+   * Returns the blob (also used to derive image file extensions), or
+   * null on failure.
+   */
+  const streamDownload = async (
+    key: string,
+    url: string,
+    filename: string | ((blob: Blob) => string),
+  ): Promise<Blob | null> => {
+    const save = (blob: Blob) => {
+      const name = typeof filename === "function" ? filename(blob) : filename;
+      const objUrl = URL.createObjectURL(blob);
+      triggerDownload(objUrl, name);
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
+    };
+    const cached = blobCacheRef.current.get(url);
+    if (cached) {
+      save(cached);
+      return cached;
+    }
+    const startedAt = Date.now();
+    const setProgress = (received: number, total: number | null) => {
+      setDlProgress((prev) => ({
+        ...prev,
+        [key]: {
+          received,
+          total,
+          elapsedSec: (Date.now() - startedAt) / 1000,
+        },
+      }));
+    };
+    // Ticker so the elapsed-seconds label keeps moving even while a
+    // chunk is in flight (only matters when the total is unknown).
+    const ticker = window.setInterval(() => {
+      setDlProgress((prev) => {
+        const cur = prev[key];
+        if (!cur || cur.total) return prev;
+        return {
+          ...prev,
+          [key]: { ...cur, elapsedSec: (Date.now() - startedAt) / 1000 },
+        };
+      });
+    }, 500);
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const totalHeader = Number(res.headers.get("content-length"));
+      const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : null;
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.body) {
+        const blob = await res.blob();
+        if (blob.size === 0) return null;
+        blobCacheRef.current.set(url, blob);
+        save(blob);
+        return blob;
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      let lastShownPct = -1;
+      let lastShownTenthMB = -1;
+      let lastShownAt = 0;
+      setProgress(0, total);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(value);
+        received += value.byteLength;
+        const pct = total ? Math.floor((received / total) * 100) : -1;
+        const tenthMB = Math.floor(received / 104_858);
+        const now = Date.now();
+        // Coarse real updates only — a jumpy label is fine, a slow
+        // download is not; never throttle the transfer itself.
+        if (
+          pct !== lastShownPct ||
+          tenthMB !== lastShownTenthMB ||
+          now - lastShownAt >= 300
+        ) {
+          lastShownPct = pct;
+          lastShownTenthMB = tenthMB;
+          lastShownAt = now;
+          setProgress(received, total);
+        }
+      }
+      if (received === 0) return null;
+      const blob = new Blob(chunks as BlobPart[], {
+        type: contentType || "application/octet-stream",
+      });
+      blobCacheRef.current.set(url, blob);
+      save(blob);
+      return blob;
+    } catch {
+      return null;
+    } finally {
+      window.clearInterval(ticker);
+      setDlProgress((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const fetchToDownload = async (url: string, filename: string): Promise<boolean> => {
+    // Keyed by URL so the button that started it shows its progress.
+    return (await streamDownload(`dl:${url}`, url, filename)) != null;
+  };
+
+  /** Progress lookup for a download started via fetchToDownload. */
+  const urlProgress = (url: string | null): DlProgress | undefined =>
+    url ? dlProgress[`dl:${url}`] : undefined;
+
+  const applyRefreshed = (freshRecord: RecordView) => {
+    setResult((current) =>
+      current?.id === freshRecord.id ? freshRecord : current,
+    );
+    queryClient.invalidateQueries({ queryKey: ["history"] });
+    return freshRecord;
+  };
+
+  const refreshMedia = async (record: RecordView) => {
+    const fresh = await api.refreshMedia({ id: record.id });
+    return applyRefreshed(fresh.record);
+  };
+
+  // Re-parse a record so its still images come back at fresh proxy
+  // URLs (the image proxy strips JPEG ICC profiles server-side).
+  // Deduped per record so several broken thumbnails firing onError
+  // at once share a single repair.
+  const repairRef = useRef<{ id: number; promise: Promise<RecordView> } | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const repairImages = async (record: RecordView): Promise<RecordView | null> => {
+    if (repairRef.current?.id === record.id) {
+      try {
+        return await repairRef.current.promise;
+      } catch {
+        return null;
+      }
+    }
+    const promise = refreshMedia(record);
+    repairRef.current = { id: record.id, promise };
+    setRepairing(true);
+    try {
+      return await promise;
+    } catch {
+      return null;
+    } finally {
+      if (repairRef.current?.promise === promise) repairRef.current = null;
+      setRepairing(false);
+    }
+  };
+
+  const downloadVideo = async (record: RecordView) => {
+    if (downloadingId != null || !record.videoUrl) return;
+    setDownloadingId(record.id);
+    setFileError(null);
+    const filename = `${baseName(record.title, record.awemeId)}.mp4`;
+    let ok = await fetchToDownload(record.videoUrl, filename);
+    if (!ok) {
+      // Signed CDN URLs expire; ask the server for a fresh one and retry once.
+      try {
+        const fresh = await refreshMedia(record);
+        if (fresh.videoUrl) {
+          ok = await fetchToDownload(fresh.videoUrl, filename);
+        }
+      } catch (error) {
+        setFileError({
+          id: record.id,
+          msg: error instanceof Error ? error.message : "下载失败，请重试",
+        });
+        setDownloadingId(null);
+        return;
+      }
+    }
+    if (!ok) {
+      setFileError({
+        id: record.id,
+        msg: "下载失败，视频地址可能已失效，请重新解析一次",
+      });
+    }
+    setDownloadingId(null);
+  };
+
+  const saveClip = async (record: RecordView, clip: ClipView, index: number) => {
+    const key = `clip-${record.id}-${index}`;
+    if (savingKey != null) return;
+    setSavingKey(key);
+    setFileError(null);
+    const filename = `${baseName(record.title, record.awemeId)}-视频${index + 1}.mp4`;
+    let ok = await fetchToDownload(clip.videoUrl, filename);
+    if (!ok) {
+      try {
+        const fresh = await refreshMedia(record);
+        const freshUrl = fresh.clips[index]?.videoUrl;
+        if (freshUrl) {
+          ok = await fetchToDownload(freshUrl, filename);
+        }
+      } catch (error) {
+        setFileError({
+          id: record.id,
+          msg: error instanceof Error ? error.message : "保存失败，请重试",
+        });
+      }
+    }
+    if (!ok) {
+      setFileError({ id: record.id, msg: "保存失败，这段视频的地址可能已失效，请重新解析一次" });
+    }
+    setSavingKey(null);
+  };
+
+  const saveImage = async (record: RecordView, url: string, index: number) => {
+    const key = `image-${record.id}-${index}`;
+    if (savingKey != null) return;
+    setSavingKey(key);
+    setFileError(null);
+    const blob = await streamDownload(
+      `dl:${url}`,
+      url,
+      (b) => `${baseName(record.title, record.awemeId)}-${index + 1}.${imageExt(b.type)}`,
+    );
+    if (!blob) {
+      setFileError({ id: record.id, msg: `第 ${index + 1} 张图片保存失败，请重试` });
+    }
+    setSavingKey(null);
+  };
+
+  const saveAllImages = async (record: RecordView) => {
+    if (savingAll || savingKey != null) return;
+    setSavingAll(true);
+    setFileError(null);
+    let failed = 0;
+    for (const [i, url] of record.images.entries()) {
+      setSavingAllLabel(`保存 ${i + 1}/${record.images.length} 张`);
+      const blob = await streamDownload(
+        `dl:${url}`,
+        url,
+        (b) => `${baseName(record.title, record.awemeId)}-${i + 1}.${imageExt(b.type)}`,
+      );
+      if (!blob) failed += 1;
+      // Small gap so the browser doesn't swallow rapid-fire downloads.
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+    }
+    if (failed > 0) {
+      setFileError({ id: record.id, msg: `${failed} 张图片保存失败，可以在图片里逐张保存` });
+    }
+    setSavingAllLabel(null);
+    setSavingAll(false);
+  };
+
+  const deleteRecord = useMutation({
+    mutationFn: (id: number) => api.deleteRecord({ id }),
+    onSuccess: (_data, id) => {
+      if (result?.id === id) setResult(null);
+      queryClient.invalidateQueries({ queryKey: ["history"] });
+    },
+    onError: (error) => {
+      setParseError(error instanceof Error ? error.message : "删除失败，请重试");
+    },
+  });
+
+  const clearHistory = useMutation({
+    mutationFn: () => api.clearHistory({}),
+    onSuccess: () => {
+      setResult(null);
+      setConfirmClear(false);
+      queryClient.invalidateQueries({ queryKey: ["history"] });
+    },
+    onError: (error) => {
+      setParseError(error instanceof Error ? error.message : "清空失败，请重试");
+    },
+  });
+
+  const submitParse = () => {
+    if (!input.trim()) {
+      setInputError("先粘贴抖音分享链接或整段分享文案");
+      return;
+    }
+    setInputError(null);
+    setParseError(null);
+    parse.mutate(input);
+  };
+
+  const pasteFromClipboard = async () => {
+    // Some webviews (notably iOS) don't expose the async clipboard API
+    // at all — say so plainly instead of failing silently.
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      setInputError("当前浏览器不支持一键粘贴，请长按输入框手动粘贴");
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        setInput(text);
+        setInputError(null);
+        setParseError(null);
+        document.getElementById("share-input")?.focus();
+      } else {
+        setInputError("剪贴板是空的，先在抖音里点「分享 → 复制链接」");
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        setInputError("浏览器拒绝了剪贴板读取权限，请允许剪贴板权限后再试，或长按输入框手动粘贴");
+      } else {
+        setInputError("读不到剪贴板，请长按输入框手动粘贴");
+      }
+    }
+  };
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1800);
+    } catch {
+      setCopiedKey(null);
+    }
+  };
+
+  const records = history.data?.records ?? [];
+  const isImages = result?.kind === "images";
+  const hasClips = (result?.clips.length ?? 0) > 0;
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <main className="mx-auto w-full max-w-3xl px-4 pb-10">
+        {/* Title */}
+        {view === "home" && (
+          <header className="pt-8 pb-5">
+            <h1 className="font-display duotone-shadow text-4xl font-black leading-tight">
+              抖音视频下载
+            </h1>
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              粘贴分享链接，拿无水印原片 · 图文和实况图文也能下：图片逐张存，动态片段逐段存
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setView("history");
+                setConfirmClear(false);
+                window.scrollTo({ top: 0 });
+              }}
+              className="mt-4 inline-flex h-10 items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm font-medium active:bg-[var(--surface-2)]"
+            >
+              <IconHistory className="h-4 w-4" />
+              解析历史
+              {records.length > 0 && (
+                <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[11px] font-bold leading-none text-black">
+                  {records.length}
+                </span>
+              )}
+              <IconChevron dir="right" className="h-4 w-4 text-[var(--dim)]" />
+            </button>
+          </header>
+        )}
+
+        {/* Parse deck */}
+        {view === "home" && (
+        <section aria-label="解析" className="rounded-3xl bg-[var(--surface)] p-4">
+          <label htmlFor="share-input" className="text-sm font-medium">
+            抖音分享链接
+          </label>
+          <textarea
+            id="share-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            rows={3}
+            placeholder="把抖音「分享 → 复制链接」的整段文案粘贴到这里"
+            className="mt-2 w-full resize-none rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-3 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+          />
+          {inputError && (
+            <p role="alert" className="mt-2 text-sm text-[var(--accent-red)]">{inputError}</p>
+          )}
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={pasteFromClipboard}
+              className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[var(--border)] px-4 text-sm font-medium active:bg-[var(--surface-2)]"
+            >
+              <IconPaste className="h-4 w-4" /> 粘贴
+            </button>
+            {input && (
+              <button
+                type="button"
+                onClick={() => { setInput(""); setInputError(null); }}
+                className="inline-flex h-10 items-center rounded-full px-3 text-sm text-[var(--dim)] active:bg-[var(--surface-2)]"
+              >
+                清空
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={submitParse}
+            disabled={parse.isPending}
+            className="btn-duotone mt-4 flex h-13 w-full items-center justify-center rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
+          >
+            {parse.isPending ? "解析中…" : "解析并预览"}
+          </button>
+          {parse.isPending && <ParseProgress />}
+          {parseError && (
+            <p role="alert" className="mt-3 rounded-2xl bg-[rgba(254,44,85,0.12)] px-3 py-2.5 text-sm text-[#ff6b8a]">
+              {parseError}
+            </p>
+          )}
+        </section>
+        )}
+
+        {/* Result */}
+        {view === "home" && result && (
+          <section aria-label="解析结果" className="mt-5 rounded-3xl bg-[var(--surface)] p-4">
+            <div className="flex gap-3">
+              <StoredThumb
+                recordId={result.id}
+                kind="cover"
+                src={result.coverUrl}
+                alt="封面"
+                className="h-28 w-21 shrink-0 rounded-2xl object-cover"
+              />
+              <div className="min-w-0 flex-1">
+                <h2 className="line-clamp-2 text-base font-semibold leading-snug">
+                  {result.title}
+                </h2>
+                <div className="mt-1.5 flex items-center gap-1.5 text-sm text-[var(--dim)]">
+                  <StoredThumb
+                    recordId={result.id}
+                    kind="avatar"
+                    src={result.authorAvatarUrl}
+                    alt=""
+                    className="h-5 w-5 shrink-0 rounded-full object-cover"
+                  />
+                  <span className="truncate">@{result.authorName}</span>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-[var(--dim)]">
+                  <span className="inline-flex items-center gap-1"><IconHeart className="h-3.5 w-3.5 text-[var(--accent-red)]" />{fmtCount(result.likeCount)}</span>
+                  <span className="inline-flex items-center gap-1"><IconComment className="h-3.5 w-3.5" />{fmtCount(result.commentCount)}</span>
+                  <span className="inline-flex items-center gap-1"><IconStar className="h-3.5 w-3.5 text-[#f5c518]" />{fmtCount(result.collectCount)}</span>
+                  <span className="inline-flex items-center gap-1"><IconShare className="h-3.5 w-3.5" />{fmtCount(result.shareCount)}</span>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {isImages ? (
+                    <>
+                      <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">
+                        图文 · {result.images.length} 张图片
+                      </span>
+                      {hasClips && (
+                        <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">
+                          {result.clips.length} 段视频
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {result.quality && (
+                        <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">{result.quality}</span>
+                      )}
+                      <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">
+                        时长 {fmtDuration(result.durationSec)}
+                      </span>
+                      {result.sizeStr && (
+                        <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">{result.sizeStr}</span>
+                      )}
+                      {result.width && result.height && (
+                        <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-xs">
+                          {result.width}×{result.height}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  <span className="rounded-full bg-[rgba(37,244,238,0.15)] px-2 py-0.5 text-xs text-[var(--accent)]">
+                    无水印
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {fileError?.id === result.id && (
+              <p role="alert" className="mt-3 text-sm text-[#ff6b8a]">{fileError.msg}</p>
+            )}
+
+            {!isImages && result.videoUrl && (
+              <>
+                <div className="mt-4 overflow-hidden rounded-2xl bg-black">
+                  <video
+                    key={result.id}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    poster={result.coverUrl ?? undefined}
+                    className="max-h-[60vh] w-full"
+                  >
+                    <source src={result.videoUrl} type="video/mp4" />
+                  </video>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void downloadVideo(result)}
+                  disabled={downloadingId === result.id}
+                  className="btn-duotone mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
+                >
+                  <IconDownload className="h-5 w-5" />
+                  {downloadingId === result.id ? dlLabel(urlProgress(result.videoUrl)) : "下载无水印视频"}
+                </button>
+
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => copyText("main-video", result.videoUrl ?? "")}
+                    className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                  >
+                    <IconLink className="h-4 w-4 shrink-0" />
+                    <span className="inline-block min-w-[4em] text-center">{copiedKey === "main-video" ? "已复制" : "复制直链"}</span>
+                  </button>
+                  {result.musicUrl ? (
+                    <a
+                      href={result.musicUrl}
+                      download
+                      className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                    >
+                      <IconMusic className="h-4 w-4" /> 背景音乐
+                    </a>
+                  ) : (
+                    <span className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm text-[var(--dim)] opacity-50">
+                      <IconMusic className="h-4 w-4" /> 无音乐
+                    </span>
+                  )}
+                  <a
+                    href={result.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-11 items-center justify-center rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                  >
+                    打开原视频
+                  </a>
+                </div>
+
+                <CaptionBlock
+                  record={result}
+                  copied={copiedKey === "caption-box"}
+                  onCopy={() => void copyText("caption-box", result.title)}
+                />
+              </>
+            )}
+
+            {isImages && (
+              <>
+                {/* Tabs: 视频 / 图片 (文案已移到下方文案框，不再单设标题页) */}
+                {hasClips && (
+                  <div
+                    role="tablist"
+                    aria-label="图文内容"
+                    className="mt-4 flex border-b border-[var(--border)]"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === "video"}
+                      onClick={() => setTab("video")}
+                      className={`inline-flex h-11 flex-1 items-center justify-center gap-1.5 text-sm font-medium ${
+                        tab === "video"
+                          ? "border-b-2 border-[var(--accent)] text-[var(--accent)]"
+                          : "text-[var(--dim)]"
+                      }`}
+                    >
+                      <IconPlay className="h-4.5 w-4.5" /> 视频
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === "images"}
+                      onClick={() => setTab("images")}
+                      className={`inline-flex h-11 flex-1 items-center justify-center gap-1.5 text-sm font-medium ${
+                        tab === "images"
+                          ? "border-b-2 border-[var(--accent)] text-[var(--accent)]"
+                          : "text-[var(--dim)]"
+                      }`}
+                    >
+                      <IconImage className="h-4.5 w-4.5" /> 图片
+                    </button>
+                  </div>
+                )}
+
+                <div className="mt-4">
+                  {tab === "video" && hasClips && (
+                    <ClipPager
+                      record={result}
+                      onSaveClip={(r, clip, i) => void saveClip(r, clip, i)}
+                      onCopyLink={(key, url) => void copyText(key, url)}
+                      savingKey={savingKey}
+                      copiedKey={copiedKey}
+                      dlProgress={dlProgress}
+                    />
+                  )}
+
+                  {tab === "images" && (
+                    <div>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                        {result.images.map((url, i) => (
+                          <ImageCell
+                            key={`${result.id}-${i}`}
+                            record={result}
+                            url={url}
+                            index={i}
+                            saving={savingKey === `image-${result.id}-${i}`}
+                            disabled={savingAll}
+                            onSave={() => void saveImage(result, url, i)}
+                            onNeedRepair={repairImages}
+                            progress={urlProgress(url)}
+                          />
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void repairImages(result)}
+                        disabled={repairing}
+                        className="mt-3 inline-flex h-10 w-full items-center justify-center rounded-full text-sm text-[var(--dim)] active:bg-[var(--surface-2)] disabled:opacity-50"
+                      >
+                        {repairing ? "正在重新获取图片…" : "有图片显示不出来？点这里重新获取"}
+                      </button>
+                      {result.images.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => void saveAllImages(result)}
+                          disabled={savingAll || savingKey != null}
+                          className="btn-duotone mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
+                        >
+                          <IconDownload className="h-5 w-5" />
+                          {savingAll ? (savingAllLabel ?? "保存中…") : `全部保存（${result.images.length} 张）`}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2">
+                  {result.musicUrl ? (
+                    <a
+                      href={result.musicUrl}
+                      download
+                      className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                    >
+                      <IconMusic className="h-4 w-4" /> 背景音乐
+                    </a>
+                  ) : (
+                    <span className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm text-[var(--dim)] opacity-50">
+                      <IconMusic className="h-4 w-4" /> 无音乐
+                    </span>
+                  )}
+                  <a
+                    href={result.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-11 items-center justify-center rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                  >
+                    打开原帖
+                  </a>
+                </div>
+
+                <CaptionBlock
+                  record={result}
+                  copied={copiedKey === "caption-box"}
+                  onCopy={() => void copyText("caption-box", result.title)}
+                />
+              </>
+            )}
+          </section>
+        )}
+
+        {/* History page */}
+        {view === "history" && (
+        <section aria-label="解析历史" className="pt-6">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-label="返回解析"
+              onClick={() => setView("home")}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] active:bg-[var(--surface-2)]"
+            >
+              <IconChevron dir="left" className="h-5 w-5" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <h2 className="text-xl font-bold">解析历史</h2>
+              {history.isPending ? (
+                <span className="skeleton-block mt-1.5 block h-3 w-44 rounded-full" aria-hidden="true" />
+              ) : history.isError ? (
+                <p className="mt-0.5 text-xs font-medium text-[#ff6b8a]">加载失败 · 点击下方按钮重试</p>
+              ) : (
+                <p className="mt-0.5 text-xs text-[var(--dim)]">
+                  共 {records.length} 条 · 最多保存 100 条，超出后自动删最旧的
+                </p>
+              )}
+            </div>
+            {records.length > 0 && !confirmClear && (
+              <button
+                type="button"
+                onClick={() => setConfirmClear(true)}
+                className="h-9 shrink-0 rounded-full px-3 text-sm text-[var(--dim)] active:bg-[var(--surface)]"
+              >
+                清空全部
+              </button>
+            )}
+            {confirmClear && (
+              <span className="flex shrink-0 items-center gap-2">
+                <span className="text-sm text-[var(--dim)]">确认清空？</span>
+                <button
+                  type="button"
+                  onClick={() => clearHistory.mutate()}
+                  disabled={clearHistory.isPending}
+                  className="h-9 rounded-full bg-[var(--accent-red)] px-3 text-sm font-semibold text-white disabled:opacity-50"
+                >
+                  清空
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="h-9 rounded-full px-3 text-sm text-[var(--dim)]"
+                >
+                  取消
+                </button>
+              </span>
+            )}
+          </div>
+
+          {history.isPending && <HistoryLoading />}
+          {history.isError && (
+            <HistoryError
+              onRetry={() => void history.refetch()}
+              isRetrying={history.isFetching}
+              onBack={() => setView("home")}
+            />
+          )}
+          {!history.isPending && !history.isError && records.length === 0 && (
+            <div className="mt-4 rounded-3xl bg-[var(--surface)] px-4 py-8 text-center">
+              <p className="text-sm text-[var(--dim)]">
+                还没有解析过，粘贴一个抖音链接试试，视频和图文都可以
+              </p>
+              <button
+                type="button"
+                onClick={() => setView("home")}
+                className="btn-duotone mt-4 inline-flex h-10 items-center rounded-full bg-[var(--accent)] px-5 text-sm font-bold text-black"
+              >
+                去解析
+              </button>
+            </div>
+          )}
+
+          <ul className="mt-3 space-y-2">
+            {records.map((r) => (
+              <li key={r.id} className="rounded-3xl bg-[var(--surface)] p-3">
+                <button
+                  type="button"
+                  aria-label={`查看：${r.title}`}
+                  onClick={() => openFromHistory(r)}
+                  className="flex w-full items-center gap-3 text-left"
+                >
+                  <StoredThumb
+                    recordId={r.id}
+                    kind="cover"
+                    src={r.coverUrl}
+                    alt=""
+                    className="h-16 w-12 shrink-0 rounded-xl object-cover"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-2 text-sm font-medium leading-snug">{r.title}</span>
+                    <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
+                      @{r.authorName} · {fmtDate(r.createdAt)}
+                      {r.kind === "images"
+                        ? ` · 图文 ${r.images.length} 图${r.clips.length > 0 ? ` ${r.clips.length} 视频` : ""}`
+                        : r.sizeStr
+                          ? ` · ${r.sizeStr}`
+                          : ""}
+                    </span>
+                    <span className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--dim)]">
+                      <IconLink className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{r.sourceUrl}</span>
+                    </span>
+                  </span>
+                </button>
+                {fileError?.id === r.id && (
+                  <p role="alert" className="mt-2 text-xs text-[#ff6b8a]">{fileError.msg}</p>
+                )}
+                <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-3">
+                  {r.kind === "video" && r.videoUrl ? (
+                    <button
+                      type="button"
+                      aria-label={`下载：${r.title}`}
+                      onClick={() => void downloadVideo(r)}
+                      disabled={downloadingId === r.id}
+                      className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black disabled:opacity-50"
+                    >
+                      <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : "下载视频"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`查看图文：${r.title}`}
+                      onClick={() => openFromHistory(r)}
+                      className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black"
+                    >
+                      查看图文
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`复制原链接：${r.title}`}
+                    onClick={() => void copyText(`hist-link-${r.id}`, r.sourceUrl)}
+                    className="inline-flex h-10 w-28 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] px-3.5 text-xs font-medium active:bg-[var(--surface-2)]"
+                  >
+                    <IconCopy className="h-4 w-4 shrink-0" /> {copiedKey === `hist-link-${r.id}` ? "已复制" : "复制链接"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除：${r.title}`}
+                    onClick={() => deleteRecord.mutate(r.id)}
+                    disabled={deleteRecord.isPending}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] active:bg-[var(--surface-2)] disabled:opacity-50"
+                  >
+                    <IconTrash className="h-4 w-4" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+        )}
+
+        {view === "home" && (
+          <footer className="mt-10 text-center text-xs leading-relaxed text-[var(--dim)]">
+            <p>请只下载你有权保存的内容，尊重原作者版权。</p>
+            <p className="mt-1">视频若已被作者删除或设为私密，解析会失败。</p>
+          </footer>
+        )}
+      </main>
+    </div>
+  );
+}
