@@ -98,23 +98,51 @@ interface DlProgress {
   elapsedSec: number;
 }
 
-function fmtMB(bytes: number): string {
-  return (bytes / 1_048_576).toFixed(1);
+/** Real percentage of a download, or null while no total is known. */
+function dlPercent(p: DlProgress | undefined): number | null {
+  if (!p || p.total == null || p.total <= 0) return null;
+  return Math.min(100, Math.round((p.received / p.total) * 100));
 }
 
 /**
- * Button label while a download streams in: coarse, real byte counts
- * counted as chunks arrive — 「下载中 X/Y MB · N%」 when the total is
- * known, elapsed seconds when it is not. No separate progress bar and
- * no size line under the button; the button text is the progress.
+ * Busy label for a download button — just the verb and the
+ * percentage («下载中 45%»), aligned with the Space version's final
+ * spec: the button stays uncrowded and no byte-size figures are
+ * shown. Transfers are single streaming requests (speed first), so
+ * the percentage jumps coarsely; every number shown is real. While
+ * no total exists yet, the label falls back to 「下载中 · 5 秒」 —
+ * elapsed seconds, so a slow start never looks frozen.
  */
 function dlLabel(p: DlProgress | undefined, verb = "下载中"): string {
   if (!p) return `${verb}…`;
-  if (p.total && p.total > 0) {
-    const pct = Math.min(100, Math.floor((p.received / p.total) * 100));
-    return `${verb} ${fmtMB(p.received)}/${fmtMB(p.total)} MB · ${pct}%`;
+  const pct = dlPercent(p);
+  if (pct != null) {
+    return `${verb} ${pct}%`;
   }
-  return `${verb} ${fmtMB(p.received)} MB · ${Math.floor(p.elapsedSec)}s`;
+  const elapsed = Math.max(0, Math.floor(p.elapsedSec));
+  return elapsed > 0 ? `${verb} · ${elapsed} 秒` : `${verb}…`;
+}
+
+/**
+ * Progress fill rendered INSIDE the download button itself (Space
+ * version): a darker layer sweeping across the button at the real
+ * byte percentage; until a percentage exists, a one-third-wide
+ * indeterminate bar sweeps instead. The label sits above it.
+ */
+function ButtonProgressFill({ progress }: { progress: DlProgress | undefined }) {
+  const percent = dlPercent(progress);
+  return (
+    <span aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+      {percent == null ? (
+        <span className="dl-indeterminate-bar block h-full w-1/3 bg-black/20" />
+      ) : (
+        <span
+          className="block h-full bg-black/20 transition-[width] duration-200 ease-out"
+          style={{ width: `${percent}%` }}
+        />
+      )}
+    </span>
+  );
 }
 
 function imageExt(contentType: string): string {
@@ -338,9 +366,14 @@ function ClipPager({
           type="button"
           onClick={() => onSaveClip(record, clip, safeIndex)}
           disabled={savingKey === saveKey}
-          className="btn-duotone inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
+          className="btn-duotone relative inline-flex h-11 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
         >
-          <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "下载中") : preparedMap[saveKey] ? "保存到图库" : "下载视频"}
+          {savingKey === saveKey && (
+            <ButtonProgressFill progress={dlProgress[`dl:${clip.videoUrl}`]} />
+          )}
+          <span className="relative inline-flex items-center gap-1.5">
+            <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : preparedMap[saveKey] ? "保存到图库" : "保存视频"}
+          </span>
         </button>
       </div>
     </div>
@@ -358,7 +391,6 @@ function ImageCell({
   disabled,
   onSave,
   onNeedRepair,
-  progress,
 }: {
   record: RecordView;
   url: string;
@@ -368,7 +400,6 @@ function ImageCell({
   disabled: boolean;
   onSave: () => void;
   onNeedRepair: (record: RecordView) => Promise<unknown>;
-  progress?: DlProgress;
 }) {
   const [src, setSrc] = useState(url);
   const [bust, setBust] = useState(0);
@@ -434,10 +465,12 @@ function ImageCell({
         type="button"
         onClick={onSave}
         disabled={saving || disabled}
-        className="flex h-10 w-full items-center justify-center gap-1.5 text-sm font-medium active:bg-[var(--border)] disabled:opacity-50"
+        className={`flex h-10 w-full items-center justify-center gap-1.5 text-sm font-medium active:bg-[var(--border)] disabled:opacity-50 ${
+          prepared ? "bg-[rgba(37,244,238,0.15)] font-bold text-[var(--accent)]" : ""
+        }`}
       >
         <IconDownload className="h-4 w-4" />
-        {saving ? dlLabel(progress, "下载中") : prepared ? "保存到图库" : `下载第 ${index + 1} 张`}
+        {prepared ? "保存到图库" : saving ? "保存中…" : `保存第 ${index + 1} 张`}
       </button>
     </figure>
   );
@@ -648,14 +681,12 @@ export function App() {
   const [result, setResult] = useState<RecordView | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [fileError, setFileError] = useState<{ id: number; msg: string } | null>(null);
-  const [saveNote, setSaveNote] = useState<{ id: number; msg: string } | null>(null);
   // Files fetched and staged on their buttons, awaiting the
   // 「保存到图库」 tap that delivers them via the system share sheet.
   const [preparedMap, setPreparedMap] = useState<Record<string, PreparedSave>>({});
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savingAll, setSavingAll] = useState(false);
-  const [savingAllLabel, setSavingAllLabel] = useState<string | null>(null);
   const [dlProgress, setDlProgress] = useState<Record<string, DlProgress>>({});
   // Blobs already fetched in this page session, keyed by URL: tapping
   // download again re-saves from memory instead of re-transferring.
@@ -826,7 +857,6 @@ export function App() {
     // Merge per key — never replace the whole map, or an item staged
     // earlier would lose its 「保存到图库」 state.
     setPreparedMap((cur) => ({ ...cur, [p.key]: p }));
-    setSaveNote(null);
   };
 
   /** Routes a freshly fetched file: touch devices stage it for the
@@ -848,8 +878,10 @@ export function App() {
    * with 「存储视频」/「存储图像」 writing straight to the photo
    * library. The promise only reports on the sheet itself: resolving
    * does NOT prove the file reached the library, so no "已保存"
-   * claim is shown and the button stays 「保存到图库」; an
-   * AbortError means the user dismissed the sheet → 「已取消保存」.
+   * claim is shown and the button stays 「保存到图库」; dismissing
+   * the sheet (AbortError) is silent too — no prompt either way.
+   * (Deliberate deviation from the Space version, which showed
+   * 「已取消保存」; the user asked for no prompt on cancel.)
    */
   const deliverPrepared = (p: PreparedSave) => {
     const files = p.files.map(
@@ -873,11 +905,15 @@ export function App() {
     }
     navigator.share({ files }).then(
       () => {
-        setSaveNote((n) => (n?.id === p.recordId ? null : n));
+        // Sheet closed. Whether the file actually landed in the
+        // library is unknowable from the page, so nothing is claimed
+        // either way — and a cancel is deliberately silent too (the
+        // user asked for no prompt); the button simply stays
+        // 「保存到图库」 for another tap.
       },
       (error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") {
-          setSaveNote({ id: p.recordId, msg: "已取消保存" });
+          // User dismissed the sheet: no prompt, nothing changes.
         } else {
           finishWithAnchor(p);
         }
@@ -951,7 +987,18 @@ export function App() {
     if (downloadingId != null || !record.videoUrl) return;
     setDownloadingId(record.id);
     setFileError(null);
-    setSaveNote(null);
+    // Show the button's progress from the first frame (Space
+    // version): the total is the record's known size, so the label
+    // reads 「下载中 0%」 while the first request is still connecting
+    // instead of a bare 「下载中…」 until the first bytes land.
+    setDlProgress((prev) => ({
+      ...prev,
+      [`dl:${record.videoUrl}`]: {
+        received: 0,
+        total: record.sizeBytes,
+        elapsedSec: 0,
+      },
+    }));
     const filename = `${baseName(record.title, record.awemeId)}.mp4`;
     let blob = await fetchMediaBlob(record.videoUrl);
     if (!blob) {
@@ -998,7 +1045,6 @@ export function App() {
     if (savingKey != null) return;
     setSavingKey(key);
     setFileError(null);
-    setSaveNote(null);
     const filename = `${baseName(record.title, record.awemeId)}-视频${index + 1}.mp4`;
     let blob = await fetchMediaBlob(clip.videoUrl);
     if (!blob) {
@@ -1040,7 +1086,6 @@ export function App() {
     if (savingKey != null) return;
     setSavingKey(key);
     setFileError(null);
-    setSaveNote(null);
     const blob = await fetchBlob(url);
     if (blob) {
       deliverFetched({
@@ -1072,11 +1117,9 @@ export function App() {
     if (savingAll || savingKey != null) return;
     setSavingAll(true);
     setFileError(null);
-    setSaveNote(null);
     const files: PreparedFile[] = [];
     let failed = 0;
     for (const [i, url] of record.images.entries()) {
-      setSavingAllLabel(`下载 ${i + 1}/${record.images.length} 张`);
       const blob = await fetchBlob(url);
       if (blob) {
         files.push({
@@ -1098,7 +1141,6 @@ export function App() {
     if (failed > 0) {
       setFileError({ id: record.id, msg: `${failed} 张图片下载失败，可以在图片里逐张保存` });
     }
-    setSavingAllLabel(null);
     setSavingAll(false);
   };
 
@@ -1331,9 +1373,6 @@ export function App() {
             {fileError?.id === result.id && (
               <p role="alert" className="mt-3 text-sm text-[#ff6b8a]">{fileError.msg}</p>
             )}
-            {saveNote?.id === result.id && (
-              <p className="mt-3 text-sm text-[var(--dim)]">{saveNote.msg}</p>
-            )}
 
             {!isImages && result.videoUrl && (
               <>
@@ -1354,14 +1393,19 @@ export function App() {
                   type="button"
                   onClick={() => void downloadVideo(result)}
                   disabled={downloadingId === result.id}
-                  className="btn-duotone mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
+                  className="btn-duotone relative mt-4 flex w-full items-center justify-center gap-2 overflow-hidden rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
                 >
-                  <IconDownload className="h-5 w-5" />
-                  {downloadingId === result.id
-                    ? dlLabel(urlProgress(result.videoUrl))
-                    : preparedMap[`video-${result.id}`]
-                      ? "保存到图库"
-                      : "下载无水印视频"}
+                  {downloadingId === result.id && (
+                    <ButtonProgressFill progress={urlProgress(result.videoUrl)} />
+                  )}
+                  <span className="relative inline-flex items-center gap-2">
+                    <IconDownload className="h-5 w-5" />
+                    {downloadingId === result.id
+                      ? dlLabel(urlProgress(result.videoUrl))
+                      : preparedMap[`video-${result.id}`]
+                        ? "保存到图库"
+                        : "下载无水印视频"}
+                  </span>
                 </button>
 
                 <div className="mt-3 grid grid-cols-3 gap-2">
@@ -1469,7 +1513,6 @@ export function App() {
                             disabled={savingAll}
                             onSave={() => void saveImage(result, url, i)}
                             onNeedRepair={repairImages}
-                            progress={urlProgress(url)}
                           />
                         ))}
                       </div>
@@ -1489,11 +1532,11 @@ export function App() {
                           className="btn-duotone mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
                         >
                           <IconDownload className="h-5 w-5" />
-                          {savingAll
-                            ? (savingAllLabel ?? "下载中…")
-                            : preparedMap[`images-all-${result.id}`]
-                              ? "保存到图库"
-                              : `全部下载（${result.images.length} 张）`}
+                          {preparedMap[`images-all-${result.id}`]
+                            ? "保存到图库"
+                            : savingAll
+                              ? "保存中…"
+                              : `全部保存（${result.images.length} 张）`}
                         </button>
                       )}
                     </div>
@@ -1648,9 +1691,6 @@ export function App() {
                 {fileError?.id === r.id && (
                   <p role="alert" className="mt-2 text-xs text-[#ff6b8a]">{fileError.msg}</p>
                 )}
-                {saveNote?.id === r.id && (
-                  <p className="mt-2 text-xs text-[var(--dim)]">{saveNote.msg}</p>
-                )}
                 <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-3">
                   {r.kind === "video" && r.videoUrl ? (
                     <button
@@ -1658,9 +1698,14 @@ export function App() {
                       aria-label={`下载：${r.title}`}
                       onClick={() => void downloadVideo(r)}
                       disabled={downloadingId === r.id}
-                      className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent)] text-sm font-bold text-black disabled:opacity-50"
+                      className="relative inline-flex h-10 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-full bg-[var(--accent)] text-sm font-bold text-black disabled:opacity-50"
                     >
-                      <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存到图库" : "下载视频"}
+                      {downloadingId === r.id && (
+                        <ButtonProgressFill progress={urlProgress(r.videoUrl)} />
+                      )}
+                      <span className="relative inline-flex items-center gap-1.5">
+                        <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存到图库" : "下载视频"}
+                      </span>
                     </button>
                   ) : (
                     <button

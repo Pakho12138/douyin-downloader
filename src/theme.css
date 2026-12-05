@@ -124,3 +124,16 @@
 @media (prefers-reduced-motion: reduce) {
   .history-error-card { animation: none; }
 }
+
+/* Download progress — indeterminate bar inside the download button
+   while no byte percentage exists yet (same as the Space version) */
+@keyframes dl-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(320%); }
+}
+.dl-indeterminate-bar {
+  animation: dl-indeterminate 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dl-indeterminate-bar { animation: none; }
+}
