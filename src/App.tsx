@@ -289,6 +289,13 @@ function IconRefresh({ className }: { className?: string }) {
     </svg>
   );
 }
+function IconExternal({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14 4h6v6" /><path d="M20 4 11 13" /><path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V7a1.5 1.5 0 0 1 1.5-1.5H11" />
+    </svg>
+  );
+}
 
 /* ---------- clip pager (视频 tab) ---------- */
 
@@ -353,11 +360,38 @@ function ClipPager({
         )}
       </div>
 
-      {/* Two rows, not one crowded row (2026-12-06): the download
-          button gets the full width like the main video button, so
-          its 「下载中 N%」 label never wraps; copy-link and the pager
-          share the second row. */}
-      <div className="mt-3">
+      {/* Layout (2026-12-06 restyle, synced from Space): the pager
+          is lightweight navigation, not an action button — a slim
+          centered row (~36px) between the player and the download
+          button: two 32px round buttons + the 1 / N counter, no
+          capsule. The download button keeps the full width like the
+          main video button, so its 「下载中 N%」 label never wraps.
+          Secondary actions sit in one three-column row under it,
+          aligned with the plain video detail's row. */}
+      <div className="mt-2 flex h-9 items-center justify-center gap-2">
+        <button
+          type="button"
+          aria-label="上一段"
+          disabled={safeIndex === 0}
+          onClick={() => setIndex(safeIndex - 1)}
+          className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-30 active:bg-[var(--surface-2)]"
+        >
+          <IconChevron dir="left" className="h-4 w-4" />
+        </button>
+        <span className="min-w-10 text-center text-sm font-semibold tabular-nums">
+          {safeIndex + 1}<span className="text-[var(--dim)]"> / {clips.length}</span>
+        </span>
+        <button
+          type="button"
+          aria-label="下一段"
+          disabled={safeIndex >= clips.length - 1}
+          onClick={() => setIndex(safeIndex + 1)}
+          className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] disabled:opacity-30 active:bg-[var(--surface-2)]"
+        >
+          <IconChevron dir="right" className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="mt-2">
         <button
           type="button"
           onClick={() => onSaveClip(record, clip, safeIndex)}
@@ -371,38 +405,36 @@ function ClipPager({
             <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`]) : preparedMap[saveKey] ? "保存" : "下载视频"}
           </span>
         </button>
-        <div className="mt-2 flex items-stretch gap-2">
+        <div className="mt-2 grid grid-cols-3 gap-2">
           <button
             type="button"
             onClick={() => onCopyLink(copyKey, clip.videoUrl)}
-            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+            className="inline-flex h-11 min-w-0 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
           >
             <IconCopy className="h-4 w-4 shrink-0" />
             <span className="inline-block min-w-[4em] text-center">{copiedKey === copyKey ? "已复制" : "复制链接"}</span>
           </button>
-          <div className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-full border border-[var(--border)] px-1.5">
-            <button
-              type="button"
-              aria-label="上一段"
-              disabled={safeIndex === 0}
-              onClick={() => setIndex(safeIndex - 1)}
-              className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
+          {record.musicUrl ? (
+            <a
+              href={relaySrc(record.musicProxyUrl, record.musicUrl)}
+              download
+              className="inline-flex h-11 min-w-0 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
             >
-              <IconChevron dir="left" className="h-5 w-5" />
-            </button>
-            <span className="min-w-10 text-center text-sm font-semibold tabular-nums">
-              {safeIndex + 1}<span className="text-[var(--dim)]"> / {clips.length}</span>
+              <IconMusic className="h-4 w-4 shrink-0" /> 背景音乐
+            </a>
+          ) : (
+            <span className="inline-flex h-11 min-w-0 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm text-[var(--dim)] opacity-50">
+              <IconMusic className="h-4 w-4 shrink-0" /> 无音乐
             </span>
-            <button
-              type="button"
-              aria-label="下一段"
-              disabled={safeIndex >= clips.length - 1}
-              onClick={() => setIndex(safeIndex + 1)}
-              className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
-            >
-              <IconChevron dir="right" className="h-5 w-5" />
-            </button>
-          </div>
+          )}
+          <a
+            href={record.sourceUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex h-11 min-w-0 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+          >
+            <IconExternal className="h-4 w-4 shrink-0" /> 打开原帖
+          </a>
         </div>
       </div>
     </div>
@@ -494,7 +526,7 @@ function ImageCell({
         type="button"
         onClick={onSave}
         disabled={saving || disabled}
-        className={`flex h-10 w-full items-center justify-center gap-1.5 text-sm font-medium active:bg-[var(--border)] disabled:opacity-50 ${
+        className={`flex h-11 w-full items-center justify-center gap-1.5 border-t border-[var(--border)] text-sm font-medium active:bg-[var(--border)] disabled:opacity-50 ${
           prepared ? "bg-[rgba(37,244,238,0.15)] font-bold text-[var(--accent)]" : ""
         }`}
       >
@@ -670,10 +702,15 @@ function CaptionBlock({
   record,
   copied,
   onCopy,
+  copyClassName = "h-10",
 }: {
   record: RecordView;
   copied: boolean;
   onCopy: () => void;
+  // Height of the copy button. The images page passes "h-11" so its
+  // copy button matches that page's secondary-button spec; the video
+  // page keeps the default.
+  copyClassName?: string;
 }) {
   return (
     <div className="mt-4">
@@ -689,7 +726,7 @@ function CaptionBlock({
       <button
         type="button"
         onClick={onCopy}
-        className="mt-2.5 inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+        className={`mt-2.5 inline-flex ${copyClassName} w-full items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]`}
       >
         <IconCopy className="h-4 w-4 shrink-0" />
         <span className="inline-block min-w-[4em] text-center">{copied ? "已复制" : "复制文案"}</span>
@@ -1735,6 +1772,21 @@ export function App() {
 
                   {tab === "images" && (
                     <div>
+                      {/* Refresh is a utility, not a primary action:
+                          a small button at the grid's top-right
+                          instead of a full-width row sitting above
+                          the main button. */}
+                      <div className="mb-2 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => void repairImages(result)}
+                          disabled={repairing}
+                          className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border)] px-3 text-xs font-medium text-[var(--dim)] active:bg-[var(--surface-2)] disabled:opacity-50"
+                        >
+                          <IconRefresh className="h-3.5 w-3.5" />
+                          {repairing ? "刷新中…" : "刷新图片"}
+                        </button>
+                      </div>
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                         {result.images.map((url, i) => (
                           <ImageCell
@@ -1750,34 +1802,32 @@ export function App() {
                           />
                         ))}
                       </div>
+                      {/* The images page's one primary button (h-12
+                          emphasized capsule spec), always rendered —
+                          a single-image post gets a main action too. */}
                       <button
                         type="button"
-                        onClick={() => void repairImages(result)}
-                        disabled={repairing}
-                        className="mt-3 inline-flex h-10 w-full items-center justify-center rounded-full text-sm text-[var(--dim)] active:bg-[var(--surface-2)] disabled:opacity-50"
+                        onClick={() => void saveAllImages(result)}
+                        disabled={savingAll || savingKey != null}
+                        className="btn-duotone mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] text-base font-bold text-black transition disabled:opacity-50"
                       >
-                        {repairing ? "正在重新获取图片…" : "有图片显示不出来？点这里重新获取"}
+                        <IconDownload className="h-5 w-5" />
+                        {preparedMap[`images-all-${result.id}`]
+                          ? "保存"
+                          : savingAll
+                            ? "保存中…"
+                            : `全部保存（${result.images.length} 张）`}
                       </button>
-                      {result.images.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => void saveAllImages(result)}
-                          disabled={savingAll || savingKey != null}
-                          className="btn-duotone mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--accent)] py-3.5 text-base font-bold text-black transition disabled:opacity-50"
-                        >
-                          <IconDownload className="h-5 w-5" />
-                          {preparedMap[`images-all-${result.id}`]
-                            ? "保存"
-                            : savingAll
-                              ? "保存中…"
-                              : `全部保存（${result.images.length} 张）`}
-                        </button>
-                      )}
                     </div>
                   )}
 
                 </div>
 
+                {/* On the video tab this row lives inside ClipPager
+                    as a three-column row (复制链接 / 背景音乐 /
+                    打开原帖); here it serves the images tab (and
+                    clip-less posts) as the two-column row. */}
+                {!(tab === "video" && hasClips) && (
                 <div className="mt-4 grid grid-cols-2 gap-2">
                   {result.musicUrl ? (
                     <a
@@ -1796,16 +1846,18 @@ export function App() {
                     href={result.sourceUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex h-11 items-center justify-center rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+                    className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                   >
-                    打开原帖
+                    <IconExternal className="h-4 w-4 shrink-0" /> 打开原帖
                   </a>
                 </div>
+                )}
 
                 <CaptionBlock
                   record={result}
                   copied={copiedKey === "caption-box"}
                   onCopy={() => void copyText("caption-box", result.title)}
+                  copyClassName="h-11"
                 />
               </>
             )}
