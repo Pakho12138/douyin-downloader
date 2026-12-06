@@ -340,51 +340,57 @@ function ClipPager({
         )}
       </div>
 
-      <div className="mt-3 flex items-stretch gap-2">
-        <button
-          type="button"
-          onClick={() => onCopyLink(copyKey, clip.videoUrl)}
-          className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
-        >
-          <IconCopy className="h-4 w-4 shrink-0" />
-          <span className="inline-block min-w-[4em] text-center">{copiedKey === copyKey ? "已复制" : "复制链接"}</span>
-        </button>
-        <div className="inline-flex h-11 items-center gap-1 rounded-full border border-[var(--border)] px-1.5">
-          <button
-            type="button"
-            aria-label="上一段"
-            disabled={safeIndex === 0}
-            onClick={() => setIndex(safeIndex - 1)}
-            className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
-          >
-            <IconChevron dir="left" className="h-5 w-5" />
-          </button>
-          <span className="min-w-10 text-center text-sm font-semibold tabular-nums">
-            {safeIndex + 1}<span className="text-[var(--dim)]"> / {clips.length}</span>
-          </span>
-          <button
-            type="button"
-            aria-label="下一段"
-            disabled={safeIndex >= clips.length - 1}
-            onClick={() => setIndex(safeIndex + 1)}
-            className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
-          >
-            <IconChevron dir="right" className="h-5 w-5" />
-          </button>
-        </div>
+      {/* Two rows, not one crowded row (2026-12-06): the download
+          button gets the full width like the main video button, so
+          its 「下载中 N%」 label never wraps; copy-link and the pager
+          share the second row. */}
+      <div className="mt-3">
         <button
           type="button"
           onClick={() => onSaveClip(record, clip, safeIndex)}
           disabled={savingKey === saveKey}
-          className="btn-duotone relative inline-flex h-11 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
+          className="btn-duotone relative flex h-11 w-full items-center justify-center gap-1.5 overflow-hidden rounded-full bg-[var(--accent)] text-sm font-bold text-black transition disabled:opacity-50"
         >
           {savingKey === saveKey && (
             <ButtonProgressFill progress={dlProgress[`dl:${clip.videoUrl}`]} />
           )}
-          <span className="relative inline-flex items-center gap-1.5">
+          <span className="relative inline-flex items-center gap-1.5 whitespace-nowrap">
             <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`]) : preparedMap[saveKey] ? "保存" : "下载视频"}
           </span>
         </button>
+        <div className="mt-2 flex items-stretch gap-2">
+          <button
+            type="button"
+            onClick={() => onCopyLink(copyKey, clip.videoUrl)}
+            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
+          >
+            <IconCopy className="h-4 w-4 shrink-0" />
+            <span className="inline-block min-w-[4em] text-center">{copiedKey === copyKey ? "已复制" : "复制链接"}</span>
+          </button>
+          <div className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-full border border-[var(--border)] px-1.5">
+            <button
+              type="button"
+              aria-label="上一段"
+              disabled={safeIndex === 0}
+              onClick={() => setIndex(safeIndex - 1)}
+              className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
+            >
+              <IconChevron dir="left" className="h-5 w-5" />
+            </button>
+            <span className="min-w-10 text-center text-sm font-semibold tabular-nums">
+              {safeIndex + 1}<span className="text-[var(--dim)]"> / {clips.length}</span>
+            </span>
+            <button
+              type="button"
+              aria-label="下一段"
+              disabled={safeIndex >= clips.length - 1}
+              onClick={() => setIndex(safeIndex + 1)}
+              className="flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-30 active:bg-[var(--surface-2)]"
+            >
+              <IconChevron dir="right" className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

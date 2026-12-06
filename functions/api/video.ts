@@ -81,13 +81,20 @@ const ALLOWED_HOST_SUFFIXES = [
   "bytecdn.cn",
   "ibytedtos.com",
   "bytetos.com",
-  // Live-photo clip URLs returned by the parser live on ByteDance's
-  // usergrowth CDN (e.g. v3-chameleon.usergrowth.com.cn), not on the
-  // douyinvod hosts the main video uses — without this suffix every
-  // clip preview/download was refused here with 400 while the main
-  // video worked, which surfaced to the user as a bogus "link
-  // expired" save failure (2026-12-06).
+  // Live-photo clip URLs returned by the parser do NOT live on the
+  // douyinvod hosts the main video uses — they come back on several
+  // ByteDance CDN families, varying clip by clip within one post:
+  // usergrowth (v3-chameleon.usergrowth.com.cn) and zjcdn
+  // (v3-dy-o.zjcdn.com) both observed 2026-12-06. Every missing
+  // family surfaces the same way: this relay answers 400, the
+  // browser's direct fetch is CORS-blocked, and the user sees a
+  // bogus "link expired" save failure for that clip only. When the
+  // parser starts returning clips on a new CDN family, add its
+  // registrable suffix here — do not loosen this to arbitrary hosts,
+  // the allowlist is what keeps this endpoint from being an open
+  // proxy (P0 cost control).
   "usergrowth.com.cn",
+  "zjcdn.com",
 ];
 
 function isAllowedHost(hostname: string): boolean {
