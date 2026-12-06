@@ -35,6 +35,9 @@ import {
 export interface ClipView {
   videoUrl: string;
   posterUrl: string | null;
+  /** Pre-signed /api/video relay path from the server (see
+   *  functions/_lib/sign.ts); null when signing is unavailable. */
+  proxyUrl?: string | null;
 }
 
 export interface RecordView {
@@ -49,6 +52,9 @@ export interface RecordView {
   videoUrl: string | null;
   watermarkUrl: string | null;
   musicUrl: string | null;
+  /** Pre-signed /api/video relay paths for videoUrl / musicUrl. */
+  videoProxyUrl?: string | null;
+  musicProxyUrl?: string | null;
   quality: string | null;
   durationSec: number | null;
   sizeBytes: number | null;
@@ -87,6 +93,11 @@ function stripMediaForStorage(record: RecordView): RecordView {
     videoUrl: null,
     watermarkUrl: null,
     musicUrl: null,
+    // The signed relay paths embed the raw media URLs in their query
+    // string — they are media URLs for storage purposes and must be
+    // stripped exactly like the raw ones.
+    videoProxyUrl: null,
+    musicProxyUrl: null,
     images: [],
     clips: [],
   };
@@ -97,6 +108,8 @@ function hasMediaUrls(record: RecordView): boolean {
     record.videoUrl ||
       record.watermarkUrl ||
       record.musicUrl ||
+      record.videoProxyUrl ||
+      record.musicProxyUrl ||
       record.coverUrl ||
       record.authorAvatarUrl ||
       record.images?.length ||
@@ -218,6 +231,7 @@ function preserveClips(
   const sameImages = existing.images.length === fresh.images.length;
   return existing.clips.map((clip) => ({
     videoUrl: clip.videoUrl,
+    proxyUrl: clip.proxyUrl ?? null,
     posterUrl: sameImages ? clip.posterUrl : fresh.coverUrl,
   }));
 }

@@ -29,12 +29,12 @@ import { UA } from "../_lib/parse";
 import {
   checkRateLimit,
   rateLimitTextResponse,
-  type RateLimitEnv,
 } from "../_lib/ratelimit";
+import { verifyVideoSignature, type SignEnv } from "../_lib/sign";
 
 interface PagesContext {
   request: Request;
-  env?: RateLimitEnv;
+  env?: SignEnv;
 }
 
 /** Max bytes one ranged request may span (preview chunk budget). */
@@ -105,7 +105,8 @@ function isAllowedHost(hostname: string): boolean {
 }
 
 export async function onRequestGet(context: PagesContext): Promise<Response> {
-  const target = new URL(context.request.url).searchParams.get("url");
+  const requestUrl = new URL(context.request.url);
+  const target = requestUrl.searchParams.get("url");
   if (!target) {
     return new Response("missing url", { status: 400 });
   }
@@ -118,9 +119,6 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return new Response("unsupported protocol", { status: 400 });
   }
-  if (!isAllowedHost(parsed.hostname)) {
-    return new Response("host not allowed", { status: 400 });
-  }
 
   const limit = await checkRateLimit(
     context.env,
@@ -129,6 +127,26 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
     RATE_LIMIT_PER_MINUTE,
   );
   if (!limit.allowed) return rateLimitTextResponse(limit);
+
+  // Access gate (general fix, 2026-12-06 — see _lib/sign.ts): a
+  // request carrying a signature is authorized by provenance — the
+  // URL was issued by our own parser, so its host needs no allowlist
+  // entry, whatever CDN family it sits on. A bad/expired signature
+  // is refused as what it is (403), not disguised as an upstream
+  // problem. Unsigned requests keep the legacy host allowlist below
+  // for older cached clients.
+  const sig = requestUrl.searchParams.get("sig");
+  const exp = requestUrl.searchParams.get("exp");
+  if (sig || exp) {
+    const ok = await verifyVideoSignature(context.env, target, exp, sig);
+    if (!ok) {
+      return new Response("invalid or expired signature", { status: 403 });
+    }
+  } else if (!isAllowedHost(parsed.hostname)) {
+    return new Response("host not allowed for unsigned requests", {
+      status: 400,
+    });
+  }
 
   const upstreamHeaders: Record<string, string> = {
     "User-Agent": UA,

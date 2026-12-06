@@ -81,6 +81,19 @@ function mediaProxy(url: string): string {
   return `/api/video?url=${encodeURIComponent(url)}`;
 }
 
+/**
+ * Relay path for a media URL: prefer the pre-signed path the server
+ * issued with the record (see functions/_lib/sign.ts — it works on
+ * any CDN host, which the unsigned path's host allowlist does not);
+ * fall back to building an unsigned relay path from the raw URL.
+ */
+function relaySrc(
+  proxyUrl: string | null | undefined,
+  rawUrl: string | null,
+): string {
+  return proxyUrl ?? (rawUrl ? mediaProxy(rawUrl) : "");
+}
+
 function baseName(title: string, awemeId: string): string {
   const cleaned = title
     .replace(/[\\/:*?"<>|\n\r]/g, " ")
@@ -331,7 +344,7 @@ function ClipPager({
             }
           }}
         >
-          <source src={mediaProxy(clip.videoUrl)} type="video/mp4" />
+          <source src={relaySrc(clip.proxyUrl, clip.videoUrl)} type="video/mp4" />
         </video>
         {duration != null && (
           <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/65 px-1.5 py-0.5 text-xs font-medium text-white">
@@ -1019,10 +1032,13 @@ export function App() {
    * usually rejects even for a perfectly fresh link, and the relay
    * is what actually delivers the bytes.
    */
-  const fetchMediaBlob = async (url: string): Promise<Blob | null> => {
+  const fetchMediaBlob = async (
+    url: string,
+    proxyUrl?: string | null,
+  ): Promise<Blob | null> => {
     const direct = await fetchBlob(url);
     if (direct) return direct;
-    return streamFetch(`dl:${url}`, mediaProxy(url));
+    return streamFetch(`dl:${url}`, relaySrc(proxyUrl, url));
   };
 
   const downloadVideo = async (record: RecordView) => {
@@ -1078,14 +1094,14 @@ export function App() {
       },
     }));
     const filename = `${baseName(target.title, target.awemeId)}.mp4`;
-    let blob = await fetchMediaBlob(videoUrl);
+    let blob = await fetchMediaBlob(videoUrl, target.videoProxyUrl);
     if (!blob) {
       // Signed CDN URLs expire; ask the server for a fresh one and retry once.
       try {
         const fresh = await refreshMedia(target);
         if (fresh.videoUrl) {
           setDlUrlById((prev) => ({ ...prev, [record.id]: fresh.videoUrl as string }));
-          blob = await fetchMediaBlob(fresh.videoUrl);
+          blob = await fetchMediaBlob(fresh.videoUrl, fresh.videoProxyUrl);
         }
       } catch (error) {
         setFileError({
@@ -1143,13 +1159,13 @@ export function App() {
         elapsedSec: 0,
       },
     }));
-    let blob = await fetchMediaBlob(record.musicUrl);
+    let blob = await fetchMediaBlob(record.musicUrl, record.musicProxyUrl);
     if (!blob) {
       // Signed CDN URLs expire; ask the server for a fresh one and retry once.
       try {
         const fresh = await refreshMedia(record);
         if (fresh.musicUrl) {
-          blob = await fetchMediaBlob(fresh.musicUrl);
+          blob = await fetchMediaBlob(fresh.musicUrl, fresh.musicProxyUrl);
         }
       } catch (error) {
         setFileError({
@@ -1194,13 +1210,13 @@ export function App() {
     setSavingKey(key);
     setFileError(null);
     const filename = `${baseName(record.title, record.awemeId)}-视频${index + 1}.mp4`;
-    let blob = await fetchMediaBlob(clip.videoUrl);
+    let blob = await fetchMediaBlob(clip.videoUrl, clip.proxyUrl);
     if (!blob) {
       try {
         const fresh = await refreshMedia(record);
-        const freshUrl = fresh.clips[index]?.videoUrl;
-        if (freshUrl) {
-          blob = await fetchMediaBlob(freshUrl);
+        const freshClip = fresh.clips[index];
+        if (freshClip?.videoUrl) {
+          blob = await fetchMediaBlob(freshClip.videoUrl, freshClip.proxyUrl);
         }
       } catch (error) {
         setFileError({
@@ -1565,7 +1581,7 @@ export function App() {
                         controls
                         playsInline
                         preload="metadata"
-                        src={mediaProxy(result.musicUrl)}
+                        src={relaySrc(result.musicProxyUrl, result.musicUrl)}
                         className="w-full"
                       />
                     </div>
@@ -1580,7 +1596,7 @@ export function App() {
                       poster={result.coverUrl ?? undefined}
                       className="max-h-[60vh] w-full"
                     >
-                      <source src={mediaProxy(result.videoUrl)} type="video/mp4" />
+                      <source src={relaySrc(result.videoProxyUrl, result.videoUrl)} type="video/mp4" />
                     </video>
                   </div>
                 )}
@@ -1765,7 +1781,7 @@ export function App() {
                 <div className="mt-4 grid grid-cols-2 gap-2">
                   {result.musicUrl ? (
                     <a
-                      href={mediaProxy(result.musicUrl)}
+                      href={relaySrc(result.musicProxyUrl, result.musicUrl)}
                       download
                       className="inline-flex h-11 items-center justify-center gap-1.5 rounded-full border border-[var(--border)] text-sm font-medium active:bg-[var(--surface-2)]"
                     >

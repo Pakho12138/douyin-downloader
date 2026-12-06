@@ -11,6 +11,12 @@
 //   relay: douyinvod sends no CORS headers either, so a direct browser
 //   fetch rejects — an earlier version assumed CORS * and every video
 //   download failed with a misleading "link expired" message.
+// - Every video/music/clip URL additionally carries a pre-signed
+//   relay path (videoProxyUrl / musicProxyUrl / clip.proxyUrl, see
+//   _lib/sign.ts): the relay trusts our signature instead of a host
+//   allowlist, so a parser URL on ANY CDN host works.
+
+import { signedVideoPath, type SignEnv } from "./sign";
 
 export const UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
@@ -18,6 +24,10 @@ export const UA =
 export interface ClipView {
   videoUrl: string;
   posterUrl: string | null;
+  /** Pre-signed /api/video relay path for this clip (see
+   *  _lib/sign.ts); null when signing is unavailable, in which case
+   *  the client builds an unsigned relay path as before. */
+  proxyUrl: string | null;
 }
 
 export interface RecordView {
@@ -32,6 +42,10 @@ export interface RecordView {
   videoUrl: string | null;
   watermarkUrl: string | null;
   musicUrl: string | null;
+  /** Pre-signed /api/video relay paths for videoUrl / musicUrl (see
+   *  _lib/sign.ts); null when signing is unavailable. */
+  videoProxyUrl: string | null;
+  musicProxyUrl: string | null;
   quality: string | null;
   durationSec: number | null;
   sizeBytes: number | null;
@@ -577,15 +591,22 @@ function proxyImageUrl(url: string | null): string | null {
  * imageIndex -1 semantics from the Space version: poster falls back to
  * the post's cover.
  */
-export function toRecordView(parsed: ParsedPost, sourceUrl: string): RecordView {
+export async function toRecordView(
+  parsed: ParsedPost,
+  sourceUrl: string,
+  signEnv?: SignEnv,
+): Promise<RecordView> {
   const coverUrl = proxyImageUrl(parsed.coverUrl);
   const images = parsed.imageUrls.map((u) => proxyImageUrl(u) as string);
-  const clips: ClipView[] = parsed.clips.map((clip) => ({
-    videoUrl: clip.url,
-    posterUrl:
-      (clip.imageIndex >= 0 ? images[clip.imageIndex] : undefined) ??
-      coverUrl,
-  }));
+  const clips: ClipView[] = await Promise.all(
+    parsed.clips.map(async (clip) => ({
+      videoUrl: clip.url,
+      posterUrl:
+        (clip.imageIndex >= 0 ? images[clip.imageIndex] : undefined) ??
+        coverUrl,
+      proxyUrl: await signedVideoPath(signEnv, clip.url),
+    })),
+  );
   return {
     id: 0,
     awemeId: parsed.awemeId,
@@ -598,6 +619,8 @@ export function toRecordView(parsed: ParsedPost, sourceUrl: string): RecordView 
     videoUrl: parsed.videoUrl,
     watermarkUrl: parsed.watermarkUrl,
     musicUrl: parsed.musicUrl,
+    videoProxyUrl: await signedVideoPath(signEnv, parsed.videoUrl),
+    musicProxyUrl: await signedVideoPath(signEnv, parsed.musicUrl),
     quality: parsed.quality,
     durationSec: parsed.durationSec,
     sizeBytes: parsed.sizeBytes,

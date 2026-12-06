@@ -14,12 +14,12 @@ import {
   rateLimitJsonResponse,
   releaseParseSlot,
   tryAcquireParseSlot,
-  type RateLimitEnv,
 } from "../_lib/ratelimit";
+import type { SignEnv } from "../_lib/sign";
 
 interface PagesContext {
   request: Request;
-  env?: RateLimitEnv;
+  env?: SignEnv;
 }
 
 /** Per-IP parse budget: far above one person's real usage, far below
@@ -71,7 +71,7 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
 
   try {
     const parsed = await parsePost(url);
-    return Response.json({ record: toRecordView(parsed, url) });
+    return Response.json({ record: await toRecordView(parsed, url, context.env) });
   } catch (error) {
     return jsonError(
       error instanceof Error ? error.message : "解析失败，请稍后重试",
