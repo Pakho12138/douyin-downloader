@@ -1,3 +1,12 @@
 name = "douyin-downloader"
 pages_build_output_dir = "dist"
 compatibility_date = "2025-11-01"
+
+# Shared rate-limit counters for functions/_lib/ratelimit.ts.
+# This binding is the source of truth for the Pages project: Git-integration
+# deploys re-derive the project deployment config from this file, so a
+# dashboard/API-only binding gets wiped on the next deploy (verified
+# 2026-12-06). Keep the variable name exactly RATE_LIMIT_KV.
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "15662f2e497a44faac79513d79ece4a6"
