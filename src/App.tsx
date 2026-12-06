@@ -806,6 +806,13 @@ export function App() {
       void repairImages(record).then((fresh) => {
         if (!fresh) {
           setParseError("自动重新解析失败，点上方「解析并预览」可重试");
+        } else {
+          // The stripped history record had no clips, so openResult
+          // defaulted to the images tab; now that fresh media is in,
+          // re-apply the same default-tab rule (only on this
+          // history-open auto-repair path — manual repairs elsewhere
+          // must not yank the user's current tab).
+          setTab(fresh.kind === "images" && fresh.clips.length === 0 ? "images" : "video");
         }
       });
     }
