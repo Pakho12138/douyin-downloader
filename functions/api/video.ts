@@ -81,6 +81,13 @@ const ALLOWED_HOST_SUFFIXES = [
   "bytecdn.cn",
   "ibytedtos.com",
   "bytetos.com",
+  // Live-photo clip URLs returned by the parser live on ByteDance's
+  // usergrowth CDN (e.g. v3-chameleon.usergrowth.com.cn), not on the
+  // douyinvod hosts the main video uses — without this suffix every
+  // clip preview/download was refused here with 400 while the main
+  // video worked, which surfaced to the user as a bogus "link
+  // expired" save failure (2026-12-06).
+  "usergrowth.com.cn",
 ];
 
 function isAllowedHost(hostname: string): boolean {

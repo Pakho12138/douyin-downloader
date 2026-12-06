@@ -382,7 +382,7 @@ function ClipPager({
             <ButtonProgressFill progress={dlProgress[`dl:${clip.videoUrl}`]} />
           )}
           <span className="relative inline-flex items-center gap-1.5">
-            <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`], "保存中") : preparedMap[saveKey] ? "保存" : "保存视频"}
+            <IconDownload className="h-4 w-4" /> {savingKey === saveKey ? dlLabel(dlProgress[`dl:${clip.videoUrl}`]) : preparedMap[saveKey] ? "保存" : "下载视频"}
           </span>
         </button>
       </div>
