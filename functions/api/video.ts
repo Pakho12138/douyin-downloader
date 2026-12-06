@@ -17,11 +17,54 @@
 //   (which also plays through this proxy) can seek.
 //
 // Only Douyin-related CDN hosts are allowed — this is not an open proxy.
+//
+// Cost controls (P0, 2026-12-06): per-IP rate limit (see
+// _lib/ratelimit.ts) and a tightened Range policy — a single range
+// only, with its span clamped to MAX_RANGE_BYTES. Whole-file requests
+// (no Range header) are the client's download path and stay untouched;
+// the preview player's ranged requests simply come back in bounded
+// chunks and it asks for the next one as playback/seeking proceeds.
 
 import { UA } from "../_lib/parse";
+import {
+  checkRateLimit,
+  rateLimitTextResponse,
+  type RateLimitEnv,
+} from "../_lib/ratelimit";
 
 interface PagesContext {
   request: Request;
+  env?: RateLimitEnv;
+}
+
+/** Max bytes one ranged request may span (preview chunk budget). */
+const MAX_RANGE_BYTES = 8 * 1024 * 1024;
+const RATE_LIMIT_PER_MINUTE = 120;
+
+/**
+ * Validate / clamp a Range header. Returns the header value to forward
+ * upstream, or null when the range is malformed or multi-part (the
+ * caller answers 416). Open-ended and suffix ranges are kept; an
+ * oversized explicit span is clamped, not rejected, so the preview
+ * player keeps working chunk by chunk.
+ */
+function sanitizeRange(header: string): string | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return null;
+  const [, startRaw, endRaw] = match;
+  if (startRaw === "" && endRaw === "") return null;
+  if (startRaw === "") {
+    // Suffix range: last N bytes — clamp N to the chunk budget.
+    const suffix = Number(endRaw);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    return `bytes=-${Math.min(suffix, MAX_RANGE_BYTES)}`;
+  }
+  const start = Number(startRaw);
+  if (endRaw === "") return `bytes=${start}-`;
+  const end = Number(endRaw);
+  if (end < start) return null;
+  const clampedEnd = Math.min(end, start + MAX_RANGE_BYTES - 1);
+  return `bytes=${start}-${clampedEnd}`;
 }
 
 const ALLOWED_HOST_SUFFIXES = [
@@ -65,12 +108,29 @@ export async function onRequestGet(context: PagesContext): Promise<Response> {
     return new Response("host not allowed", { status: 400 });
   }
 
+  const limit = await checkRateLimit(
+    context.env,
+    "video",
+    context.request,
+    RATE_LIMIT_PER_MINUTE,
+  );
+  if (!limit.allowed) return rateLimitTextResponse(limit);
+
   const upstreamHeaders: Record<string, string> = {
     "User-Agent": UA,
     Referer: "https://www.douyin.com/",
   };
   const range = context.request.headers.get("Range");
-  if (range) upstreamHeaders["Range"] = range;
+  if (range) {
+    const sanitized = sanitizeRange(range);
+    if (sanitized === null) {
+      return new Response("invalid range", {
+        status: 416,
+        headers: { "Content-Range": "bytes */*" },
+      });
+    }
+    upstreamHeaders["Range"] = sanitized;
+  }
 
   let res: Response;
   try {

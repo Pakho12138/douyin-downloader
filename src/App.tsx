@@ -731,6 +731,22 @@ export function App() {
     openResult(record);
     setView("home");
     window.scrollTo({ top: 0, behavior: "smooth" });
+    // History records are stored without any media URLs (stripped
+    // before persisting — see api.ts), so a record opened from history
+    // has nothing playable yet. Re-parse it right away through the
+    // existing repair path so fresh media lands in place, instead of
+    // leaving the user on an empty result page.
+    const hasMedia =
+      record.kind === "images"
+        ? record.images.length > 0 || record.clips.length > 0
+        : Boolean(record.videoUrl);
+    if (!hasMedia) {
+      void repairImages(record).then((fresh) => {
+        if (!fresh) {
+          setParseError("自动重新解析失败，点上方「解析并预览」可重试");
+        }
+      });
+    }
   };
 
   const parse = useMutation({

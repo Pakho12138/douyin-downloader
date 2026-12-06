@@ -9,10 +9,22 @@ import {
   parsePost,
   toRecordView,
 } from "../_lib/parse";
+import {
+  checkRateLimit,
+  rateLimitJsonResponse,
+  releaseParseSlot,
+  tryAcquireParseSlot,
+  type RateLimitEnv,
+} from "../_lib/ratelimit";
 
 interface PagesContext {
   request: Request;
+  env?: RateLimitEnv;
 }
+
+/** Per-IP parse budget: far above one person's real usage, far below
+ *  what upstream-flooding abuse needs. */
+const RATE_LIMIT_PER_MINUTE = 30;
 
 function jsonError(message: string, status: number): Response {
   return Response.json({ error: message }, { status });
@@ -41,6 +53,22 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonError("这看起来不是抖音链接，请粘贴抖音分享链接", 400);
   }
 
+  // Cost controls (P0, 2026-12-06): each parse fans out to two paid-
+  // cost upstream parsers, so gate it per IP (shared KV tier when
+  // bound, per-isolate memory otherwise — see _lib/ratelimit.ts) and
+  // cap how many pipelines one isolate runs concurrently. The 2-minute
+  // result cache + in-flight dedupe inside parsePost stay as they are.
+  const limit = await checkRateLimit(
+    context.env,
+    "parse",
+    context.request,
+    RATE_LIMIT_PER_MINUTE,
+  );
+  if (!limit.allowed) return rateLimitJsonResponse(limit);
+  if (!tryAcquireParseSlot()) {
+    return jsonError("解析的人有点多，请稍等一下再试", 429);
+  }
+
   try {
     const parsed = await parsePost(url);
     return Response.json({ record: toRecordView(parsed, url) });
@@ -49,6 +77,8 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       error instanceof Error ? error.message : "解析失败，请稍后重试",
       422,
     );
+  } finally {
+    releaseParseSlot();
   }
 }
 

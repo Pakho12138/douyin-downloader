@@ -6,14 +6,21 @@
 //   /api/parse, which runs the Douyin parse pipeline and returns a record.
 // - History TEXT records live in this browser's localStorage only
 //   (newest first, capped at 100, deduped by awemeId): source link,
-//   title, author, stats and parse time. Post media (images / clips /
-//   videos) is NOT stored — opening a record re-parses from its source
-//   link for fresh media.
+//   title, author, stats and parse time. Post media is NOT stored:
+//   every record is passed through stripMediaForStorage before it is
+//   written, so no signed media URL (video / music / images / clips —
+//   and not the cover / avatar URLs either) ever lands in localStorage.
+//   Opening a history record re-parses from its source link for fresh
+//   media (see App's openFromHistory). Records written by older
+//   versions, which did persist the full record with its signed URLs,
+//   are stripped the same way on load (one-time migration in
+//   loadHistory).
 // - The two small thumbnails per record — cover and author avatar —
 //   ARE stored, as blobs in IndexedDB (see thumbs.ts): localStorage
-//   could not hold 100 records of images. The UI prefers the stored
-//   blob and falls back to a default placeholder image when the blob
-//   is missing or the live URL has expired.
+//   could not hold 100 records of images. They are captured from the
+//   full in-memory record BEFORE the storage copy is stripped. The UI
+//   prefers the stored blob and falls back to a default placeholder
+//   image when the blob is missing.
 // History is per-browser / per-device and never leaves the device.
 
 import {
@@ -64,28 +71,79 @@ const HISTORY_KEY = "douyin-downloader:history:v1";
 const NEXT_ID_KEY = "douyin-downloader:next-id:v1";
 const HISTORY_CAP = 100;
 
+/**
+ * The storage shape of a record: text metadata only. All signed media
+ * URLs are nulled out — video / watermark / music, the 图文 image list,
+ * live-photo clips, and the cover / avatar URLs (the thumbnails
+ * themselves live as blobs in IndexedDB, captured before stripping).
+ * In-memory records returned to the UI are never stripped; this only
+ * shapes what is written to / read back from localStorage.
+ */
+function stripMediaForStorage(record: RecordView): RecordView {
+  return {
+    ...record,
+    authorAvatarUrl: null,
+    coverUrl: null,
+    videoUrl: null,
+    watermarkUrl: null,
+    musicUrl: null,
+    images: [],
+    clips: [],
+  };
+}
+
+function hasMediaUrls(record: RecordView): boolean {
+  return Boolean(
+    record.videoUrl ||
+      record.watermarkUrl ||
+      record.musicUrl ||
+      record.coverUrl ||
+      record.authorAvatarUrl ||
+      record.images?.length ||
+      record.clips?.length,
+  );
+}
+
 function loadHistory(): RecordView[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return (parsed as RecordView[]).filter(
+    const records = (parsed as RecordView[]).filter(
       (r) => r && typeof r.id === "number" && typeof r.awemeId === "string",
     );
+    // One-time migration: records persisted by older versions still
+    // carry their full signed media URLs. Strip them on load and write
+    // the cleaned history straight back so the stale signed URLs do
+    // not linger in localStorage.
+    if (records.some(hasMediaUrls)) {
+      const stripped = records.map(stripMediaForStorage);
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(stripped));
+      } catch {
+        // If the rewrite fails the in-memory copy is still stripped;
+        // the next load retries the migration.
+      }
+      return stripped;
+    }
+    return records;
   } catch {
     return [];
   }
 }
 
 function saveHistory(records: RecordView[]): void {
-  let kept = records.slice(0, HISTORY_CAP);
+  // Media URLs are stripped before anything is written (see
+  // stripMediaForStorage) — callers pass full in-memory records.
+  let kept = records.slice(0, HISTORY_CAP).map(stripMediaForStorage);
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(kept));
   } catch {
-    // Quota exceeded (many image-post records carry long signed URLs):
-    // drop the oldest half and retry once so the newest parse still lands.
-    kept = records.slice(0, Math.floor(HISTORY_CAP / 2));
+    // Quota exceeded: drop the oldest half and retry once so the
+    // newest parse still lands. (Stripped records are small; this is
+    // a safety net, not the expected path.)
+    kept = kept.slice(0, Math.floor(HISTORY_CAP / 2));
     try {
       localStorage.setItem(HISTORY_KEY, JSON.stringify(kept));
     } catch {
@@ -143,6 +201,13 @@ function sanitizeFilename(title: string, awemeId: string): string {
  * comes back without live-photo clips must never erase clips an earlier
  * parse already captured for this post. Posters are only kept when the
  * image lineup is unchanged; otherwise they fall back to the new cover.
+ *
+ * Accepted trade-off (P0, 2026-12-06): `existing` is now loaded from
+ * storage, where clips are stripped before persisting, so after a page
+ * reload existing.clips is always empty and this protection only helps
+ * within the session that produced the clips in memory. Keeping clips
+ * in localStorage just for this merge was rejected — signed media URLs
+ * do not belong in persistent storage.
  */
 function preserveClips(
   fresh: ServerRecord,
@@ -174,10 +239,12 @@ export const api = {
       createdAt: new Date().toISOString(),
     };
     const rest = history.filter((r) => r.awemeId !== parsed.awemeId);
-    saveHistory([record, ...rest]);
-    // Store the small cover/avatar blobs in IndexedDB so the history
-    // row keeps its pictures after the signed URLs expire.
+    // Store the small cover/avatar blobs in IndexedDB FIRST, from the
+    // full record — saveHistory strips the cover/avatar URLs (along
+    // with all other media URLs) from the copy it persists, and the
+    // history row keeps its pictures via these blobs.
     await cacheRecordThumbs(record);
+    saveHistory([record, ...rest]);
     return { record };
   },
 
@@ -209,8 +276,10 @@ export const api = {
       // like the Space version's in-place row update.
       createdAt: existing.createdAt,
     };
-    saveHistory(history.map((r) => (r.id === args.id ? record : r)));
+    // Same order as parseVideo: capture the thumbnail blobs from the
+    // full record before the stripped copy is persisted.
     await cacheRecordThumbs(record);
+    saveHistory(history.map((r) => (r.id === args.id ? record : r)));
     return {
       record,
       filename: sanitizeFilename(existing.title, existing.awemeId),
@@ -226,9 +295,14 @@ export const api = {
     );
     // Backfill (fire-and-forget): records saved before thumbnails were
     // stored — or whose thumbnail fetch failed at parse time — get one
-    // more chance while their signed URLs may still be alive.
+    // more chance while their signed URLs may still be alive. Stored
+    // records no longer carry cover/avatar URLs at all (stripped
+    // before persisting), so for them there is nothing to backfill
+    // from — and cacheRecordThumbs must NOT be called with a URL-less
+    // record, as it would delete the stored blobs instead.
     void (async () => {
       for (const r of records) {
+        if (!r.coverUrl && !r.authorAvatarUrl) continue;
         const [cover, avatar] = await Promise.all([
           getThumb(thumbKey("cover", r.id)),
           getThumb(thumbKey("avatar", r.id)),
