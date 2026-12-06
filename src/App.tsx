@@ -699,6 +699,12 @@ export function App() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savingAll, setSavingAll] = useState(false);
   const [dlProgress, setDlProgress] = useState<Record<string, DlProgress>>({});
+  // The URL a record's in-flight video download is actually fetching.
+  // History rows are persisted without media URLs (stripped before
+  // storage — see api.ts), so their own videoUrl is null and cannot
+  // key the progress lookup; the download registers the fresh URL it
+  // re-parsed here, keyed by record id, for the history button.
+  const [dlUrlById, setDlUrlById] = useState<Record<number, string>>({});
   // Blobs already fetched in this page session, keyed by URL: tapping
   // download again re-saves from memory instead of re-transferring.
   const blobCacheRef = useRef(new Map<string, Blob>());
@@ -869,6 +875,12 @@ export function App() {
   const urlProgress = (url: string | null): DlProgress | undefined =>
     url ? dlProgress[`dl:${url}`] : undefined;
 
+  /** Progress for a history row's download button: the row itself
+   *  carries no videoUrl (stripped in storage), so fall back to the
+   *  fresh URL the in-flight download registered for this record. */
+  const historyDlProgress = (r: RecordView): DlProgress | undefined =>
+    urlProgress(dlUrlById[r.id] ?? r.videoUrl);
+
   /* ---------- staged delivery (fetch once, save on the next tap) ---------- */
 
   /** Browser-download delivery, one anchor click per file. Only used
@@ -1016,28 +1028,57 @@ export function App() {
       deliverPrepared(staged);
       return;
     }
-    if (downloadingId != null || !record.videoUrl) return;
+    if (downloadingId != null) return;
     setDownloadingId(record.id);
     setFileError(null);
+    // History records are persisted without any media URL (stripped
+    // before storage — see api.ts), so a download started from the
+    // history page has no videoUrl yet: re-parse from the record's
+    // source link first and download the fresh URL instead of
+    // silently doing nothing.
+    let target = record;
+    if (!target.videoUrl) {
+      try {
+        target = await refreshMedia(record);
+      } catch (error) {
+        setFileError({
+          id: record.id,
+          msg: error instanceof Error ? error.message : "重新解析失败，请重试",
+        });
+        setDownloadingId(null);
+        return;
+      }
+      if (!target.videoUrl) {
+        setFileError({
+          id: record.id,
+          msg: "重新解析失败，视频可能已被删除或设为私密",
+        });
+        setDownloadingId(null);
+        return;
+      }
+    }
+    const videoUrl = target.videoUrl;
+    setDlUrlById((prev) => ({ ...prev, [record.id]: videoUrl }));
     // Show the button's progress from the first frame (Space
     // version): the total is the record's known size, so the label
     // reads 「下载中 0%」 while the first request is still connecting
     // instead of a bare 「下载中…」 until the first bytes land.
     setDlProgress((prev) => ({
       ...prev,
-      [`dl:${record.videoUrl}`]: {
+      [`dl:${videoUrl}`]: {
         received: 0,
-        total: record.sizeBytes,
+        total: target.sizeBytes ?? record.sizeBytes,
         elapsedSec: 0,
       },
     }));
-    const filename = `${baseName(record.title, record.awemeId)}.mp4`;
-    let blob = await fetchMediaBlob(record.videoUrl);
+    const filename = `${baseName(target.title, target.awemeId)}.mp4`;
+    let blob = await fetchMediaBlob(videoUrl);
     if (!blob) {
       // Signed CDN URLs expire; ask the server for a fresh one and retry once.
       try {
-        const fresh = await refreshMedia(record);
+        const fresh = await refreshMedia(target);
         if (fresh.videoUrl) {
+          setDlUrlById((prev) => ({ ...prev, [record.id]: fresh.videoUrl as string }));
           blob = await fetchMediaBlob(fresh.videoUrl);
         }
       } catch (error) {
@@ -1831,7 +1872,9 @@ export function App() {
                     <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
                       @{r.authorName} · {fmtDate(r.createdAt)}
                       {r.kind === "images"
-                        ? ` · 图文 ${r.images.length} 图${r.clips.length > 0 ? ` ${r.clips.length} 视频` : ""}`
+                        ? r.images.length > 0
+                          ? ` · 图文 ${r.images.length} 图${r.clips.length > 0 ? ` ${r.clips.length} 视频` : ""}`
+                          : " · 图文"
                         : r.sizeStr
                           ? ` · ${r.sizeStr}`
                           : ""}
@@ -1846,7 +1889,7 @@ export function App() {
                   <p role="alert" className="mt-2 text-xs text-[#ff6b8a]">{fileError.msg}</p>
                 )}
                 <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-3">
-                  {r.kind === "video" && r.videoUrl ? (
+                  {r.kind === "video" ? (
                     <button
                       type="button"
                       aria-label={`下载：${r.title}`}
@@ -1855,10 +1898,10 @@ export function App() {
                       className="relative inline-flex h-10 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-full bg-[var(--accent)] text-sm font-bold text-black disabled:opacity-50"
                     >
                       {downloadingId === r.id && (
-                        <ButtonProgressFill progress={urlProgress(r.videoUrl)} />
+                        <ButtonProgressFill progress={historyDlProgress(r)} />
                       )}
                       <span className="relative inline-flex items-center gap-1.5">
-                        <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(urlProgress(r.videoUrl)) : preparedMap[`video-${r.id}`] ? "保存" : "下载视频"}
+                        <IconDownload className="h-4 w-4" /> {downloadingId === r.id ? dlLabel(historyDlProgress(r)) : preparedMap[`video-${r.id}`] ? "保存" : "下载视频"}
                       </span>
                     </button>
                   ) : (
