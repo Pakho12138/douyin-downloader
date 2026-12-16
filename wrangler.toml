@@ -2,11 +2,20 @@ name = "douyin-downloader"
 pages_build_output_dir = "dist"
 compatibility_date = "2025-11-01"
 
-# Shared rate-limit counters for functions/_lib/ratelimit.ts.
-# This binding is the source of truth for the Pages project: Git-integration
-# deploys re-derive the project deployment config from this file, so a
+# Bindings in this file are the source of truth for the Pages project:
+# Git-integration deploys re-derive deployment config from here, so a
 # dashboard/API-only binding gets wiped on the next deploy (verified
-# 2026-12-06). Keep the variable name exactly RATE_LIMIT_KV.
+# 2026-12-06). Keep variable names exactly as the Functions expect.
+
+# KV stores only the media-signing secret (see functions/_lib/sign.ts).
 [[kv_namespaces]]
 binding = "RATE_LIMIT_KV"
 id = "15662f2e497a44faac79513d79ece4a6"
+
+# D1 stores atomic rate-limit and daily-budget counters
+# (see functions/_lib/ratelimit.ts). Pages Functions cannot bind the
+# Workers Rate Limiting API, and KV increments are not atomic.
+[[d1_databases]]
+binding = "RATE_LIMIT_DB"
+database_name = "dytool-rate-limit"
+database_id = "35d619a9-c171-4180-b1ca-508cd905a449"

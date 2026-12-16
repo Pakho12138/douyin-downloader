@@ -13,9 +13,17 @@
 //   download failed with a misleading "link expired" message.
 // - Every video/music/clip URL additionally carries a pre-signed
 //   relay path (videoProxyUrl / musicProxyUrl / clip.proxyUrl, see
-//   _lib/sign.ts): the relay trusts our signature instead of a host
-//   allowlist, so a parser URL on ANY CDN host works.
+//   _lib/sign.ts). Upstream URLs are validated against known
+//   Douyin/ByteDance CDN suffixes before they are returned or signed;
+//   the relay repeats that host check even for signed requests.
 
+import {
+  fetchWithValidatedRedirects,
+  isDouyinPageUrl,
+  isDouyinShortLink,
+  validateDouyinPageUrl,
+  validateMediaUrl,
+} from "./media-url";
 import { signedVideoPath, type SignEnv } from "./sign";
 
 export const UA =
@@ -66,22 +74,128 @@ type Clip = { url: string; imageIndex: number };
 export function extractDouyinUrl(text: string): string | null {
   const matches = text.match(/https?:\/\/[^\s"'<>，。、；！？）】」]+/g);
   if (!matches || matches.length === 0) return null;
-  const cleaned = matches.map((m) => m.replace(/[)）\].,，。]+$/, ""));
-  const douyin = cleaned.find(
-    (m) =>
-      m.includes("douyin.com") ||
-      m.includes("iesdouyin.com") ||
-      m.includes("amemv.com"),
-  );
-  return douyin ?? cleaned[0] ?? null;
+  for (const match of matches) {
+    const cleaned = match.replace(/[)）\].,，。]+$/, "");
+    const validated = validateDouyinPageUrl(cleaned);
+    if (validated) return validated;
+  }
+  return null;
 }
 
 export function isDouyinUrl(url: string): boolean {
-  return (
-    url.includes("douyin.com") ||
-    url.includes("iesdouyin.com") ||
-    url.includes("amemv.com")
+  return isDouyinPageUrl(url);
+}
+
+/* ---------- untrusted upstream payload helpers ---------- */
+
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+function optionalString(value: unknown, maxLength = 4096): string | null {
+  return typeof value === "string" && value.length <= maxLength ? value : null;
+}
+
+function requiredId(value: unknown): string | null {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+    return String(value);
+  }
+  return typeof value === "string" && /^\d{5,30}$/.test(value) ? value : null;
+}
+
+function optionalNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
+function optionalRoundedNumber(value: unknown): number | null {
+  const number = optionalNumber(value);
+  return number === null ? null : Math.round(number);
+}
+
+function validatedImageUrls(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const urls: string[] = [];
+  for (const item of value.slice(0, 100)) {
+    const url = validateMediaUrl(item, "image");
+    if (url) urls.push(url);
+  }
+  return urls;
+}
+
+const MAX_UPSTREAM_JSON_BYTES = 2 * 1024 * 1024;
+
+async function readJsonCapped(res: Response): Promise<unknown> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_UPSTREAM_JSON_BYTES) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > MAX_UPSTREAM_JSON_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchParserJson(
+  url: string,
+  allowedHost: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  const res = await fetchWithValidatedRedirects(
+    url,
+    (candidate) => {
+      try {
+        const parsed = new URL(candidate);
+        return parsed.protocol === "https:" &&
+          parsed.hostname.toLowerCase() === allowedHost &&
+          !parsed.username &&
+          !parsed.password &&
+          (!parsed.port || parsed.port === "443")
+          ? parsed.toString()
+          : null;
+      } catch {
+        return null;
+      }
+    },
+    {
+      headers: { "User-Agent": UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+      maxRedirects: 3,
+    },
   );
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`upstream http ${res.status}`);
+  }
+  return readJsonCapped(res);
 }
 
 /* ---------- unified parse result ---------- */
@@ -127,96 +241,77 @@ function urlPath(u: string): string {
 /* ---------- BugPk parser (primary: handles video, image posts and
    live-photo posts whose images each carry a video clip) ---------- */
 
-interface BugpkData {
-  type?: string;
-  title?: string;
-  desc?: string;
-  author?: { name?: string; avatar?: string };
-  cover?: string;
-  url?: string | null;
-  quality?: string;
-  duration?: number | null;
-  size?: number;
-  size_label?: string;
-  images?: string[];
-  live_photo?: { image?: string; video?: string }[];
-  music?: { url?: string };
-  extra?: {
-    aweme_id?: string;
-    statistics?: {
-      digg_count?: number;
-      comment_count?: number;
-      collect_count?: number;
-      share_count?: number;
-    };
-  };
-}
-
 async function parseViaBugpk(url: string): Promise<ParsedPost | null> {
-  let res: Response;
+  let json: unknown;
   try {
-    res = await fetch(
+    // Short timeout: BugPk normally answers in ~2s; when it hangs,
+    // fail fast so the fallback runs instead of making the user
+    // stare at a spinner for the old 45s.
+    json = await fetchParserJson(
       `https://api.bugpk.com/api/douyin?url=${encodeURIComponent(url)}`,
-      {
-        headers: { "User-Agent": UA, Accept: "application/json" },
-        // Short timeout: BugPk normally answers in ~2s; when it hangs,
-        // fail fast so the fallback runs instead of making the user
-        // stare at a spinner for the old 45s.
-        signal: AbortSignal.timeout(20_000),
-      },
+      "api.bugpk.com",
+      20_000,
     );
   } catch {
     return null;
   }
-  if (!res.ok) return null;
-  const json = (await res.json().catch(() => null)) as {
-    code?: number;
-    data?: BugpkData | unknown[];
-  } | null;
-  if (!json || json.code !== 200 || !json.data || Array.isArray(json.data)) {
-    return null;
-  }
-  const data = json.data;
-  const awemeId = data.extra?.aweme_id;
+  const root = asRecord(json);
+  const data = asRecord(root?.data);
+  if (!root || root.code !== 200 || !data) return null;
+
+  const extra = asRecord(data.extra);
+  const awemeId = requiredId(extra?.aweme_id);
   if (!awemeId) return null;
 
-  const images = (data.images ?? []).filter(
-    (u): u is string => typeof u === "string" && u.length > 0,
-  );
+  const images = validatedImageUrls(data.images);
   const clips: Clip[] = [];
-  for (const [i, lp] of (data.live_photo ?? []).entries()) {
-    if (!lp.video) continue;
-    let imageIndex = lp.image
-      ? images.findIndex((img) => urlPath(img) === urlPath(lp.image ?? ""))
+  const livePhotos = Array.isArray(data.live_photo)
+    ? data.live_photo.slice(0, 100)
+    : [];
+  for (const [i, rawClip] of livePhotos.entries()) {
+    const lp = asRecord(rawClip);
+    const clipUrl = validateMediaUrl(lp?.video, "video");
+    if (!clipUrl) continue;
+    const posterUrl = validateMediaUrl(lp?.image, "image");
+    let imageIndex = posterUrl
+      ? images.findIndex((img) => urlPath(img) === urlPath(posterUrl))
       : -1;
     if (imageIndex < 0 && i < images.length) imageIndex = i;
-    clips.push({ url: lp.video, imageIndex });
+    clips.push({ url: clipUrl, imageIndex });
   }
 
-  const isVideo = typeof data.url === "string" && data.url.length > 0;
+  const rawVideoUrl = optionalString(data.url);
+  const videoUrl = validateMediaUrl(rawVideoUrl, "video");
+  // A present-but-untrusted main URL is an upstream integrity failure,
+  // not a static post. Reject the whole result so the fallback can run.
+  if (rawVideoUrl && !videoUrl) return null;
+  const isVideo = videoUrl !== null;
   if (!isVideo && images.length === 0) return null;
 
-  const stats = data.extra?.statistics;
+  const author = asRecord(data.author);
+  const music = asRecord(data.music);
+  const stats = asRecord(extra?.statistics);
+  const title = optionalString(data.title, 2000) ?? optionalString(data.desc, 2000);
   return {
     awemeId,
-    title: (data.title ?? data.desc ?? "").trim() || "（无标题）",
-    authorName: data.author?.name?.trim() || "未知作者",
-    authorAvatarUrl: data.author?.avatar ?? null,
-    coverUrl: data.cover ?? null,
+    title: title?.trim() || "（无标题）",
+    authorName: optionalString(author?.name, 500)?.trim() || "未知作者",
+    authorAvatarUrl: validateMediaUrl(author?.avatar, "image"),
+    coverUrl: validateMediaUrl(data.cover, "image"),
     kind: isVideo ? "video" : "images",
-    videoUrl: isVideo ? (data.url as string) : null,
+    videoUrl,
     watermarkUrl: null,
-    musicUrl: data.music?.url ?? null,
-    quality: data.quality ? data.quality : null,
-    durationSec: data.duration != null ? Math.round(data.duration) : null,
-    sizeBytes: data.size ? data.size : null,
-    sizeStr: data.size_label ? data.size_label : null,
+    musicUrl: validateMediaUrl(music?.url, "video"),
+    quality: optionalString(data.quality, 200),
+    durationSec: optionalRoundedNumber(data.duration),
+    sizeBytes: optionalRoundedNumber(data.size),
+    sizeStr: optionalString(data.size_label, 200),
     width: null,
     height: null,
-    likeCount: stats?.digg_count ?? null,
-    commentCount: stats?.comment_count ?? null,
-    collectCount: stats?.collect_count ?? null,
-    shareCount: stats?.share_count ?? null,
+    likeCount: optionalRoundedNumber(stats?.digg_count),
+    commentCount: optionalRoundedNumber(stats?.comment_count),
+    collectCount: optionalRoundedNumber(stats?.collect_count),
+    shareCount: optionalRoundedNumber(stats?.share_count),
     imageUrls: isVideo ? [] : images,
     clips: isVideo ? [] : clips,
     expectClips: data.type === "live" || clips.length > 0,
@@ -225,97 +320,62 @@ async function parseViaBugpk(url: string): Promise<ParsedPost | null> {
 
 /* ---------- Xingzhige parser (fallback: videos and static image posts) ---------- */
 
-interface XzgItem {
-  title?: string;
-  cover?: string;
-  muisic?: string;
-  music?: string;
-  url?: string;
-  ury?: string;
-  quality?: string;
-  duration?: number;
-  size?: number;
-  size_str?: string;
-  width?: number;
-  height?: number;
-  images?: string[];
-}
-
-interface XzgResponse {
-  code?: number;
-  msg?: string;
-  data?: {
-    jx?: { item_id?: string; type?: string };
-    author?: { name?: string; avatar?: string };
-    stat?: {
-      like?: number;
-      comment?: number;
-      collect?: number;
-      share?: number;
-      aweme_id?: string;
-    };
-    item?: XzgItem;
-  };
-}
-
-async function callParseApi(url: string): Promise<XzgResponse> {
-  let res: Response;
+async function parseViaXingzhige(url: string): Promise<ParsedPost> {
+  let json: unknown;
   try {
-    res = await fetch(
+    json = await fetchParserJson(
       `https://api.xingzhige.com/API/douyin/?url=${encodeURIComponent(url)}`,
-      {
-        headers: { "User-Agent": UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(30_000),
-      },
+      "api.xingzhige.com",
+      30_000,
     );
   } catch {
     throw new Error("解析服务暂时连不上，请稍后重试");
   }
-  if (!res.ok) {
-    throw new Error(`解析服务返回异常（HTTP ${res.status}），请稍后重试`);
+  const root = asRecord(json);
+  const data = asRecord(root?.data);
+  if (!root || root.code !== 0 || !data) {
+    // Never surface the upstream's raw msg: it describes that
+    // service's own state and may contain arbitrary text.
+    throw new Error("解析失败，请换个链接重试");
   }
-  const json = (await res.json().catch(() => null)) as XzgResponse | null;
-  if (!json) throw new Error("解析服务返回了无法识别的内容，请稍后重试");
-  return json;
-}
-
-async function parseViaXingzhige(url: string): Promise<ParsedPost> {
-  const json = await callParseApi(url);
-  if (json.code !== 0 || !json.data) {
-    throw new Error(json.msg ? `解析失败：${json.msg}` : "解析失败，请换个链接重试");
-  }
-  const item = json.data.item;
-  const awemeId = json.data.jx?.item_id ?? json.data.stat?.aweme_id ?? null;
+  const item = asRecord(data.item);
+  const jx = asRecord(data.jx);
+  const stat = asRecord(data.stat);
+  const awemeId = requiredId(jx?.item_id) ?? requiredId(stat?.aweme_id);
   if (!item || !awemeId) {
     throw new Error("解析结果不完整，请稍后重试");
   }
-  const images = (item.images ?? []).filter(
-    (u): u is string => typeof u === "string" && u.length > 0,
-  );
-  const isVideo = typeof item.url === "string" && item.url.length > 0;
+  const images = validatedImageUrls(item.images);
+  const rawVideoUrl = optionalString(item.url);
+  const videoUrl = validateMediaUrl(rawVideoUrl, "video");
+  if (rawVideoUrl && !videoUrl) {
+    throw new Error("解析结果不完整，请稍后重试");
+  }
+  const isVideo = videoUrl !== null;
   if (!isVideo && images.length === 0) {
     throw new Error("没有拿到可下载的内容，作品可能已被删除或设为私密");
   }
+  const author = asRecord(data.author);
   return {
     awemeId,
-    title: (item.title ?? "").trim() || "（无标题）",
-    authorName: json.data.author?.name?.trim() || "未知作者",
-    authorAvatarUrl: json.data.author?.avatar ?? null,
-    coverUrl: item.cover ?? null,
+    title: optionalString(item.title, 2000)?.trim() || "（无标题）",
+    authorName: optionalString(author?.name, 500)?.trim() || "未知作者",
+    authorAvatarUrl: validateMediaUrl(author?.avatar, "image"),
+    coverUrl: validateMediaUrl(item.cover, "image"),
     kind: isVideo ? "video" : "images",
-    videoUrl: isVideo ? (item.url as string) : null,
-    watermarkUrl: item.ury ?? null,
-    musicUrl: item.muisic ?? item.music ?? null,
-    quality: item.quality ?? null,
-    durationSec: item.duration != null ? Math.round(item.duration) : null,
-    sizeBytes: item.size ?? null,
-    sizeStr: item.size_str ?? null,
-    width: item.width ?? null,
-    height: item.height ?? null,
-    likeCount: json.data.stat?.like ?? null,
-    commentCount: json.data.stat?.comment ?? null,
-    collectCount: json.data.stat?.collect ?? null,
-    shareCount: json.data.stat?.share ?? null,
+    videoUrl,
+    watermarkUrl: validateMediaUrl(item.ury, "video"),
+    musicUrl: validateMediaUrl(item.muisic ?? item.music, "video"),
+    quality: optionalString(item.quality, 200),
+    durationSec: optionalRoundedNumber(item.duration),
+    sizeBytes: optionalRoundedNumber(item.size),
+    sizeStr: optionalString(item.size_str, 200),
+    width: optionalRoundedNumber(item.width),
+    height: optionalRoundedNumber(item.height),
+    likeCount: optionalRoundedNumber(stat?.like),
+    commentCount: optionalRoundedNumber(stat?.comment),
+    collectCount: optionalRoundedNumber(stat?.collect),
+    shareCount: optionalRoundedNumber(stat?.share),
     imageUrls: isVideo ? [] : images,
     clips: [],
     expectClips: false,
@@ -341,14 +401,17 @@ function isCompleteParse(post: ParsedPost): boolean {
 function awemeRefFromUrl(
   u: string,
 ): { id: string; kind: "video" | "note" } | null {
-  const canonical = u.match(/\/(video|note)\/(\d{10,})/);
+  const validated = validateDouyinPageUrl(u);
+  if (!validated) return null;
+  const pathname = new URL(validated).pathname;
+  const canonical = pathname.match(/^\/(video|note)\/(\d{10,})(?:\/|$)/);
   if (canonical) {
     return {
       id: canonical[2] as string,
       kind: canonical[1] === "note" ? "note" : "video",
     };
   }
-  const share = u.match(/\/share\/(video|slides)\/(\d{10,})/);
+  const share = pathname.match(/^\/share\/(video|slides)\/(\d{10,})(?:\/|$)/);
   if (share) {
     return {
       id: share[2] as string,
@@ -360,31 +423,40 @@ function awemeRefFromUrl(
 
 /**
  * Builds the canonical www.douyin.com/video|note/<id> URL for a link.
- * Short links (v.douyin.com) are resolved by following their redirect
- * server-side: a live short link lands on an iesdouyin share URL that
- * carries the aweme id, while an expired one lands on the Douyin home
- * page and yields null. Parsers intermittently fail on one URL form
- * while succeeding on the other, so the canonical form is a genuinely
- * different second shot, not a repeat of the same request.
+ * Short links (exact host v.douyin.com) are resolved manually, hop by
+ * hop, and every redirect target must remain on a Douyin page host.
+ * A live short link lands on an iesdouyin share URL that carries the
+ * aweme id, while an expired one lands on the Douyin home page and
+ * yields null.
  */
 async function resolveCanonicalUrl(url: string): Promise<string | null> {
   const direct = awemeRefFromUrl(url);
   if (direct) return `https://www.douyin.com/${direct.kind}/${direct.id}`;
-  if (!url.includes("v.douyin.com")) return null;
+  if (!isDouyinShortLink(url)) return null;
+
+  let current = validateDouyinPageUrl(url);
+  if (!current) return null;
   try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA },
-      redirect: "follow",
-      signal: AbortSignal.timeout(10_000),
-    });
-    const finalUrl = res.url;
-    try {
-      await res.body?.cancel();
-    } catch {
-      // best effort: only the final URL was needed
+    for (let hop = 0; hop <= 5; hop++) {
+      const res = await fetch(current, {
+        headers: { "User-Agent": UA },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+      await res.body?.cancel().catch(() => undefined);
+      if (res.status < 300 || res.status >= 400) {
+        const ref = awemeRefFromUrl(current);
+        return ref ? `https://www.douyin.com/${ref.kind}/${ref.id}` : null;
+      }
+      const location = res.headers.get("location");
+      if (!location || hop === 5) return null;
+      const next = validateDouyinPageUrl(new URL(location, current).toString());
+      if (!next) return null;
+      const ref = awemeRefFromUrl(next);
+      if (ref) return `https://www.douyin.com/${ref.kind}/${ref.id}`;
+      current = next;
     }
-    const ref = awemeRefFromUrl(finalUrl);
-    return ref ? `https://www.douyin.com/${ref.kind}/${ref.id}` : null;
+    return null;
   } catch {
     return null;
   }
@@ -436,7 +508,7 @@ async function doParsePost(url: string): Promise<ParsedPost> {
   if (canonical && canonical !== url) {
     const fromCanonical = await tryBugpk(canonical);
     if (fromCanonical) return fromCanonical;
-  } else if (!canonical && url.includes("v.douyin.com")) {
+  } else if (!canonical && isDouyinShortLink(url)) {
     // The short link resolved to nothing (expired links land on the
     // Douyin home page): remember this for the error message below.
     shortLinkDead = true;
@@ -471,23 +543,53 @@ async function doParsePost(url: string): Promise<ParsedPost> {
 const inflightParses = new Map<string, Promise<ParsedPost>>();
 const parseCache = new Map<string, { post: ParsedPost; at: number }>();
 const PARSE_CACHE_MS = 120_000;
+const PARSE_CACHE_MAX_ENTRIES = 200;
+
+function parseCacheKey(url: string): string {
+  const ref = awemeRefFromUrl(url);
+  return ref ? `aweme:${ref.kind}:${ref.id}` : url;
+}
+
+function pruneParseCache(now = Date.now()): void {
+  for (const [key, entry] of parseCache) {
+    if (now - entry.at >= PARSE_CACHE_MS) parseCache.delete(key);
+  }
+  while (parseCache.size > PARSE_CACHE_MAX_ENTRIES) {
+    const oldest = parseCache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    parseCache.delete(oldest);
+  }
+}
 
 export async function parsePost(url: string): Promise<ParsedPost> {
-  const cached = parseCache.get(url);
-  if (cached && Date.now() - cached.at < PARSE_CACHE_MS) {
+  const validatedUrl = validateDouyinPageUrl(url);
+  if (!validatedUrl) throw new Error("这看起来不是抖音链接，请粘贴抖音分享链接");
+  const key = parseCacheKey(validatedUrl);
+  pruneParseCache();
+  const cached = parseCache.get(key);
+  if (cached) {
+    // Refresh insertion order for the bounded cache.
+    parseCache.delete(key);
+    parseCache.set(key, cached);
     return cached.post;
   }
-  const inflight = inflightParses.get(url);
+  const inflight = inflightParses.get(key);
   if (inflight) return inflight;
-  const promise = doParsePost(url)
+  const promise = doParsePost(validatedUrl)
     .then((post) => {
-      parseCache.set(url, { post, at: Date.now() });
+      // Incomplete live-photo results are useful as a last resort for
+      // this request, but caching them would freeze the missing clips
+      // for every repeat parse in the window.
+      if (isCompleteParse(post)) {
+        parseCache.set(key, { post, at: Date.now() });
+        pruneParseCache();
+      }
       return post;
     })
     .finally(() => {
-      inflightParses.delete(url);
+      inflightParses.delete(key);
     });
-  inflightParses.set(url, promise);
+  inflightParses.set(key, promise);
   return promise;
 }
 
@@ -580,8 +682,8 @@ export function sanitizeFilename(title: string, awemeId: string): string {
 /* ---------- record view (image URLs rewritten to the proxy) ---------- */
 
 function proxyImageUrl(url: string | null): string | null {
-  if (!url) return null;
-  return `/api/image?url=${encodeURIComponent(url)}`;
+  const validated = validateMediaUrl(url, "image");
+  return validated ? `/api/image?url=${encodeURIComponent(validated)}` : null;
 }
 
 /**
@@ -597,9 +699,14 @@ export async function toRecordView(
   signEnv?: SignEnv,
 ): Promise<RecordView> {
   const coverUrl = proxyImageUrl(parsed.coverUrl);
-  const images = parsed.imageUrls.map((u) => proxyImageUrl(u) as string);
+  const images = parsed.imageUrls
+    .map((u) => proxyImageUrl(u))
+    .filter((u): u is string => u !== null);
+  const validClips = parsed.clips
+    .map((clip) => ({ ...clip, url: validateMediaUrl(clip.url, "video") }))
+    .filter((clip): clip is Clip => clip.url !== null);
   const clips: ClipView[] = await Promise.all(
-    parsed.clips.map(async (clip) => ({
+    validClips.map(async (clip) => ({
       videoUrl: clip.url,
       posterUrl:
         (clip.imageIndex >= 0 ? images[clip.imageIndex] : undefined) ??
@@ -607,6 +714,8 @@ export async function toRecordView(
       proxyUrl: await signedVideoPath(signEnv, clip.url),
     })),
   );
+  const videoUrl = validateMediaUrl(parsed.videoUrl, "video");
+  const musicUrl = validateMediaUrl(parsed.musicUrl, "video");
   return {
     id: 0,
     awemeId: parsed.awemeId,
@@ -616,11 +725,11 @@ export async function toRecordView(
     authorName: parsed.authorName,
     authorAvatarUrl: proxyImageUrl(parsed.authorAvatarUrl),
     coverUrl,
-    videoUrl: parsed.videoUrl,
-    watermarkUrl: parsed.watermarkUrl,
-    musicUrl: parsed.musicUrl,
-    videoProxyUrl: await signedVideoPath(signEnv, parsed.videoUrl),
-    musicProxyUrl: await signedVideoPath(signEnv, parsed.musicUrl),
+    videoUrl,
+    watermarkUrl: validateMediaUrl(parsed.watermarkUrl, "video"),
+    musicUrl,
+    videoProxyUrl: await signedVideoPath(signEnv, videoUrl),
+    musicProxyUrl: await signedVideoPath(signEnv, musicUrl),
     quality: parsed.quality,
     durationSec: parsed.durationSec,
     sizeBytes: parsed.sizeBytes,

@@ -1,28 +1,15 @@
-// Signed media-relay URLs (general fix, 2026-12-06).
+// Signed media-relay URLs.
 //
-// Problem this replaces: /api/video used to decide access purely by a
-// host allowlist. The parsers return media URLs on whatever ByteDance
-// CDN family happens to serve that file — douyinvod for the main
-// video, douyinstatic for music, and for live-photo clips a DIFFERENT
-// family per clip within one post (usergrowth, then zjcdn, both
-// observed live). Every unlisted family broke that clip's preview
-// and download with a misleading "link expired" error, and the
-// allowlist had to be patched host by host forever.
-//
-// Fix: trust provenance, not the host. When /api/parse builds a
-// record, it attaches to every media URL a pre-signed relay path
-// (/api/video?url=…&exp=…&sig=…). The relay verifies the HMAC: a
-// valid signature proves the URL was issued by our own parser, so
-// ANY host it returns works — no enumeration. Unsigned requests
-// still fall back to the legacy host allowlist (older cached
-// clients), and a forged/absent signature for an unlisted host is
-// refused, so the endpoint is still not an open proxy (the P0 cost
-// controls — rate limit + this gate — stay intact).
+// A signature proves a URL was issued by our parser and has not been
+// altered or expired. It is NOT a substitute for host validation:
+// parser output is untrusted, so URLs are checked against known
+// Douyin/ByteDance CDN suffixes before signing and again in
+// /api/video before fetching. This keeps a compromised upstream from
+// using the signer to launder an arbitrary host into the relay.
 //
 // Secret source, in order: the MEDIA_SIGN_SECRET Pages env var; else
 // a random secret generated once and kept in the RATE_LIMIT_KV
-// namespace (server-side only, never shipped to clients or the
-// repo).
+// namespace (server-side only, never shipped to clients or the repo).
 //
 // KV consistency rules (learned live, 2026-12-06): KV is eventually
 // consistent, so during first-ever generation two isolates can each
@@ -35,6 +22,7 @@
 // any isolate that cached a race loser. Once generation settles,
 // every isolate converges on the single stored secret.
 
+import { validateMediaUrl } from "./media-url";
 import type { RateLimitEnv, RateLimitKv } from "./ratelimit";
 
 export interface SignEnv extends RateLimitEnv {
@@ -144,7 +132,8 @@ export async function signedVideoPath(
   env: SignEnv | undefined,
   rawUrl: string | null,
 ): Promise<string | null> {
-  if (!rawUrl) return null;
+  const validatedUrl = validateMediaUrl(rawUrl, "video");
+  if (!validatedUrl) return null;
   // KV-backed secrets are re-read fresh when signing: an isolate
   // still caching a first-generation race loser must not keep
   // minting signatures the rest of the fleet will reject. (Env-var
@@ -160,8 +149,8 @@ export async function signedVideoPath(
   }
   if (!secret) return null;
   const exp = Math.floor(Date.now() / 1000) + SIGN_TTL_SEC;
-  const sig = await hmacHex(secret, `${rawUrl}.${exp}`);
-  return `/api/video?url=${encodeURIComponent(rawUrl)}&exp=${exp}&sig=${sig}`;
+  const sig = await hmacHex(secret, `${validatedUrl}.${exp}`);
+  return `/api/video?url=${encodeURIComponent(validatedUrl)}&exp=${exp}&sig=${sig}`;
 }
 
 /** Verifies a relay request's signature against its url/exp params.
