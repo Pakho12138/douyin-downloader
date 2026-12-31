@@ -1,5 +1,8 @@
 // Douyin parse pipeline, ported faithfully from the Muse Space version
-// (server/src/actions.ts). Differences vs the Space version:
+// (server/src/actions.ts), with a self-hosted primary channel added
+// 2026-12-31 (parseViaDetailApi: Douyin's own no-login detail API) after
+// both third-party parsers died at once; BugPk / Xingzhige remain as
+// fallbacks. Differences vs the Space version:
 // - No database / blob storage: the result is returned to the client,
 //   which keeps history in localStorage.
 // - Cover / avatar / post images are NOT copied anywhere; their URLs are
@@ -130,9 +133,12 @@ function validatedImageUrls(value: unknown): string[] {
 
 const MAX_UPSTREAM_JSON_BYTES = 2 * 1024 * 1024;
 
-async function readJsonCapped(res: Response): Promise<unknown> {
+async function readJsonCapped(
+  res: Response,
+  maxBytes = MAX_UPSTREAM_JSON_BYTES,
+): Promise<unknown> {
   const declared = Number(res.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > MAX_UPSTREAM_JSON_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     await res.body?.cancel().catch(() => undefined);
     return null;
   }
@@ -145,7 +151,7 @@ async function readJsonCapped(res: Response): Promise<unknown> {
     if (done) break;
     if (!value) continue;
     total += value.byteLength;
-    if (total > MAX_UPSTREAM_JSON_BYTES) {
+    if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
       return null;
     }
@@ -168,6 +174,7 @@ async function fetchParserJson(
   url: string,
   allowedHost: string,
   timeoutMs: number,
+  options: { userAgent?: string; maxBytes?: number } = {},
 ): Promise<unknown> {
   const res = await fetchWithValidatedRedirects(
     url,
@@ -186,7 +193,10 @@ async function fetchParserJson(
       }
     },
     {
-      headers: { "User-Agent": UA, Accept: "application/json" },
+      headers: {
+        "User-Agent": options.userAgent ?? UA,
+        Accept: "application/json",
+      },
       signal: AbortSignal.timeout(timeoutMs),
       maxRedirects: 3,
     },
@@ -195,7 +205,7 @@ async function fetchParserJson(
     await res.body?.cancel().catch(() => undefined);
     throw new Error(`upstream http ${res.status}`);
   }
-  return readJsonCapped(res);
+  return readJsonCapped(res, options.maxBytes);
 }
 
 /* ---------- unified parse result ---------- */
@@ -382,6 +392,310 @@ async function parseViaXingzhige(url: string): Promise<ParsedPost> {
   };
 }
 
+/* ---------- Self-hosted parser (primary: Douyin's own no-login detail
+   API, so parsing no longer depends on a third-party parse service
+   staying up — BugPk and Xingzhige both died on 2026-12-31 while this
+   endpoint kept answering. Method reference: jiuhunwl/short_videos
+   Cloudflare Workers edition (non-commercial licence; this is an
+   independent implementation for personal use). Video, image and
+   live-photo posts all come from the same detail payload. ---------- */
+
+const DETAIL_UA =
+  "Mozilla/5.0 (Linux; Android 13; 2210132C Build/TKQ1.220829.002) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36";
+
+function firstUrlOf(value: unknown): string | null {
+  const record = asRecord(value);
+  for (const key of ["url_list", "urlList"]) {
+    const list = record?.[key];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === "string" && item) return item;
+      }
+    }
+  }
+  return null;
+}
+
+function urlCandidatesOf(value: unknown): string[] {
+  const record = asRecord(value);
+  const out: string[] = [];
+  for (const key of ["url_list", "urlList"]) {
+    const list = record?.[key];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === "string" && item) out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Picks a playable CDN URL from a play_addr candidate list: the v3-web
+ * line first, then v26-web rewritten onto the v26-luna host (the raw
+ * v26-web host refuses relay fetches), then whatever came first. Every
+ * candidate still has to pass the media host allowlist, and the
+ * watermarked playwm path is rewritten to the clean play path.
+ */
+function pickPlayUrl(candidates: string[]): string | null {
+  let v26: string | null = null;
+  let first: string | null = null;
+  for (const raw of candidates) {
+    const cleaned = raw.replace(/playwm/g, "play");
+    const validated = validateMediaUrl(cleaned, "video");
+    if (!validated) continue;
+    if (!first) first = validated;
+    if (validated.includes("v3-web")) return validated;
+    if (!v26 && validated.includes("v26-web")) {
+      v26 = validateMediaUrl(
+        validated.replace(/\/\/([^/]+)/, "//v26-luna.douyinvod.com"),
+        "video",
+      );
+    }
+  }
+  return v26 ?? first;
+}
+
+function vidOf(videoInfo: JsonRecord | null): string | null {
+  const playAddr = asRecord(videoInfo?.play_addr);
+  const uri = optionalString(playAddr?.uri, 128) ?? optionalString(videoInfo?.uri, 128);
+  return uri && /^[A-Za-z0-9_-]{5,128}$/.test(uri) ? uri : null;
+}
+
+/**
+ * Resolves a vid to the original-quality CDN URL: the play endpoint
+ * 302-redirects to it. Every hop must stay on the media allowlist.
+ * Returns null when resolution fails — the caller keeps the bit_rate
+ * URL it already has.
+ */
+async function resolveOriginalUrl(vid: string | null): Promise<string | null> {
+  if (!vid) return null;
+  let current =
+    `https://aweme.snssdk.com/aweme/v1/play/?video_id=${encodeURIComponent(vid)}&ratio=default&line=0`;
+  try {
+    for (let hop = 0; hop < 3; hop++) {
+      const res = await fetch(current, {
+        headers: { "User-Agent": DETAIL_UA },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+      await res.body?.cancel().catch(() => undefined);
+      if (res.status < 300 || res.status >= 400) return null;
+      const location = res.headers.get("location");
+      if (!location) return null;
+      const next = validateMediaUrl(
+        new URL(location, current).toString().replace(/playwm/g, "play"),
+        "video",
+      );
+      if (!next) return null;
+      current = next;
+      if (!current.includes("aweme.snssdk.com")) return current;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function requestAwemeDetail(
+  awemeId: string,
+  aid: string,
+): Promise<JsonRecord | null> {
+  let json: unknown;
+  try {
+    const params = new URLSearchParams({
+      aweme_id: awemeId,
+      aid,
+      device_platform: "web",
+      version_code: "190500",
+      version_name: "19.5.0",
+    });
+    json = await fetchParserJson(
+      `https://api.amemv.com/aweme/v1/aweme/detail/?${params.toString()}`,
+      "api.amemv.com",
+      12_000,
+      { userAgent: DETAIL_UA, maxBytes: 4 * 1024 * 1024 },
+    );
+  } catch {
+    return null;
+  }
+  const root = asRecord(json);
+  if (!root || root.status_code !== 0) return null;
+  const detail = asRecord(root.aweme_detail);
+  if (!detail || String(detail.aweme_id ?? "") !== awemeId) return null;
+  return detail;
+}
+
+function detailImages(detail: JsonRecord): JsonRecord[] {
+  for (const key of ["images", "image_list"]) {
+    const list = detail[key];
+    if (Array.isArray(list) && list.length > 0) {
+      return list
+        .slice(0, 100)
+        .map((item) => asRecord(item))
+        .filter((item): item is JsonRecord => item !== null);
+    }
+  }
+  return [];
+}
+
+async function parseViaDetailApi(awemeId: string): Promise<ParsedPost | null> {
+  if (!/^[1-9]\d{15,19}$/.test(awemeId)) return null;
+  // Videos prefer the 精选 aid (it carries play_count); image and
+  // live-photo posts need aid 6383 for their image/clip payload.
+  let detail = await requestAwemeDetail(awemeId, "392139");
+  const primaryHasImages = detail !== null && detailImages(detail).length > 0;
+  const primaryVideo = asRecord(detail?.video);
+  const primaryHasVideo =
+    primaryVideo !== null &&
+    (asRecord(primaryVideo.play_addr) !== null ||
+      (Array.isArray(primaryVideo.bit_rate) && primaryVideo.bit_rate.length > 0));
+  if (!detail || primaryHasImages || !primaryHasVideo) {
+    const fallback = await requestAwemeDetail(awemeId, "6383");
+    if (fallback) detail = fallback;
+  }
+  if (!detail) return null;
+
+  const author = asRecord(detail.author);
+  const music = asRecord(detail.music);
+  const stats = asRecord(detail.statistics);
+  const video = asRecord(detail.video);
+  const rawDuration = optionalNumber(video?.duration);
+  const base = {
+    awemeId,
+    title:
+      optionalString(detail.desc, 2000)?.trim() ||
+      optionalString(detail.item_title, 2000)?.trim() ||
+      "（无标题）",
+    authorName: optionalString(author?.nickname, 500)?.trim() || "未知作者",
+    authorAvatarUrl: validateMediaUrl(
+      firstUrlOf(author?.avatar_thumb) ?? firstUrlOf(author?.avatar_medium),
+      "image",
+    ),
+    coverUrl: validateMediaUrl(
+      firstUrlOf(video?.origin_cover) ??
+        firstUrlOf(video?.cover) ??
+        firstUrlOf(detail.cover),
+      "image",
+    ),
+    watermarkUrl: null,
+    musicUrl: validateMediaUrl(firstUrlOf(music?.play_url), "video"),
+    durationSec:
+      rawDuration === null
+        ? null
+        : Math.round(rawDuration >= 1000 ? rawDuration / 1000 : rawDuration),
+    likeCount: optionalRoundedNumber(stats?.digg_count),
+    commentCount: optionalRoundedNumber(stats?.comment_count),
+    collectCount: optionalRoundedNumber(stats?.collect_count),
+    shareCount: optionalRoundedNumber(stats?.share_count),
+  };
+
+  const images = detailImages(detail);
+  if (images.length > 0) {
+    const imageUrls: string[] = [];
+    const clipJobs: { imageIndex: number; fallbackUrl: string; vid: string | null }[] = [];
+    let expectClips = false;
+    for (const img of images) {
+      const imgUrl = validateMediaUrl(firstUrlOf(img), "image");
+      if (!imgUrl) continue;
+      const imageIndex = imageUrls.length;
+      imageUrls.push(imgUrl);
+      const clipVideo = asRecord(img.video);
+      if (clipVideo && (asRecord(clipVideo.play_addr) || vidOf(clipVideo))) {
+        expectClips = true;
+        const fallbackUrl = pickPlayUrl(
+          urlCandidatesOf(asRecord(clipVideo.play_addr)),
+        );
+        if (fallbackUrl) {
+          clipJobs.push({ imageIndex, fallbackUrl, vid: vidOf(clipVideo) });
+        }
+      }
+    }
+    if (imageUrls.length === 0) return null;
+    // Original-quality clip URLs, bounded concurrency like the
+    // reference implementation; failures keep the play_addr URL.
+    const clips: Clip[] = [];
+    for (let i = 0; i < clipJobs.length; i += 8) {
+      const batch = clipJobs.slice(i, i + 8);
+      const resolved = await Promise.all(
+        batch.map((job) => resolveOriginalUrl(job.vid)),
+      );
+      batch.forEach((job, j) => {
+        clips.push({
+          url: resolved[j] ?? job.fallbackUrl,
+          imageIndex: job.imageIndex,
+        });
+      });
+    }
+    return {
+      ...base,
+      coverUrl: base.coverUrl ?? imageUrls[0] ?? null,
+      kind: "images",
+      videoUrl: null,
+      quality: null,
+      sizeBytes: null,
+      sizeStr: null,
+      width: null,
+      height: null,
+      imageUrls,
+      clips,
+      expectClips,
+    };
+  }
+
+  if (!video) return null;
+  const bitRates = (Array.isArray(video.bit_rate) ? video.bit_rate : [])
+    .map((item) => asRecord(item))
+    .filter((item): item is JsonRecord => item !== null)
+    .sort(
+      (a, b) =>
+        (optionalNumber(b.bit_rate) ?? 0) - (optionalNumber(a.bit_rate) ?? 0),
+    );
+  let videoUrl: string | null = null;
+  let quality: string | null = null;
+  let sizeBytes: number | null = null;
+  let width: number | null = optionalRoundedNumber(video.width);
+  let height: number | null = optionalRoundedNumber(video.height);
+  for (const rate of bitRates) {
+    const picked = pickPlayUrl(urlCandidatesOf(asRecord(rate.play_addr)));
+    if (!picked) continue;
+    videoUrl = picked;
+    quality = optionalString(rate.gear_name, 200);
+    sizeBytes =
+      optionalRoundedNumber(rate.data_size) ??
+      optionalRoundedNumber(asRecord(rate.play_addr)?.data_size);
+    width = optionalRoundedNumber(rate.width) ?? width;
+    height = optionalRoundedNumber(rate.height) ?? height;
+    break;
+  }
+  if (!videoUrl) {
+    videoUrl = pickPlayUrl(urlCandidatesOf(asRecord(video.play_addr)));
+    sizeBytes = optionalRoundedNumber(asRecord(video.play_addr)?.data_size);
+  }
+  const original = await resolveOriginalUrl(vidOf(video));
+  if (original) {
+    videoUrl = original;
+    quality = "original";
+    // The original file is not the bit_rate file; its size is unknown
+    // until the relay streams it, so do not report the smaller size.
+    sizeBytes = null;
+  }
+  if (!videoUrl) return null;
+  return {
+    ...base,
+    kind: "video",
+    videoUrl,
+    quality: quality ?? optionalString(video.ratio, 200),
+    sizeBytes,
+    sizeStr: null,
+    width,
+    height,
+    imageUrls: [],
+    clips: [],
+    expectClips: false,
+  };
+}
+
 /**
  * A parse result counts as complete when it is a plain video, a static
  * image post, or a live-photo post whose clips actually came back. A
@@ -463,6 +777,22 @@ async function resolveCanonicalUrl(url: string): Promise<string | null> {
 }
 
 async function doParsePost(url: string): Promise<ParsedPost> {
+  // Self-hosted detail-API parse first: it needs only the aweme id, so
+  // resolve the canonical URL up front (instant for canonical links,
+  // one redirect hop for short links). A complete result returns
+  // immediately and no third-party parser is touched at all; an
+  // incomplete one (live post without clips) is kept as `best` while
+  // the third-party chain below gets its chance to do better.
+  const canonical = await resolveCanonicalUrl(url);
+  const shortLinkDead = !canonical && isDouyinShortLink(url);
+  let best: ParsedPost | null = null;
+  const ref = canonical ? awemeRefFromUrl(canonical) : null;
+  if (ref) {
+    const self = await parseViaDetailApi(ref.id);
+    if (self && isCompleteParse(self)) return self;
+    if (self) best = self;
+  }
+
   // Xingzhige starts immediately, in parallel: if BugPk hangs or fails,
   // the fallback's answer is already on its way instead of only starting
   // after a long timeout. (Xingzhige never returns live-photo clips, so
@@ -480,7 +810,6 @@ async function doParsePost(url: string): Promise<ParsedPost> {
   // genuinely different shots: the pasted URL, one retry when a live
   // post comes back without clips, and finally the canonical
   // /video|note/<id> form of the same post.
-  let best: ParsedPost | null = null;
   const tryBugpk = async (candidate: string): Promise<ParsedPost | null> => {
     let post = await parseViaBugpk(candidate);
     if (post && !isCompleteParse(post)) {
@@ -503,16 +832,13 @@ async function doParsePost(url: string): Promise<ParsedPost> {
   const fromOriginal = await tryBugpk(url);
   if (fromOriginal) return fromOriginal;
 
-  let shortLinkDead = false;
-  const canonical = await resolveCanonicalUrl(url);
   if (canonical && canonical !== url) {
     const fromCanonical = await tryBugpk(canonical);
     if (fromCanonical) return fromCanonical;
-  } else if (!canonical && isDouyinShortLink(url)) {
-    // The short link resolved to nothing (expired links land on the
-    // Douyin home page): remember this for the error message below.
-    shortLinkDead = true;
   }
+  // shortLinkDead (computed above): the short link resolved to nothing
+  // — expired links land on the Douyin home page — which selects the
+  // more specific error message below.
   if (best) return best;
 
   const xzg = await xzgPromise;
